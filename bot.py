@@ -3,10 +3,6 @@ import telebot, requests, urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# ============================================================
-# КОНФИГ
-# ============================================================
-
 BOT_TOKEN = os.getenv('BOT_TOKEN')
 ADMIN_ID = int(os.getenv('ADMIN_ID', '8000630493'))
 GIGACHAT_AUTH_KEY = os.getenv('GIGACHAT_AUTH_KEY')
@@ -19,6 +15,7 @@ CLAN_NAME = "Мой клан"
 POST_LIMIT = 5
 POST_WINDOW = 5 * 3600
 ADMIN_NICK = "Makakawo777"
+TAG_SYNC_INTERVAL = 60
 
 RANKS = ["Глава", "Зам", "Старейшина", "Участник"]
 
@@ -42,17 +39,9 @@ bot = telebot.TeleBot(BOT_TOKEN)
 DB_PATH = "/app/data/clan.db"
 
 print(f"[CONFIG] BOT_TOKEN: {'OK' if BOT_TOKEN else 'MISSING!'}", flush=True)
-print(f"[CONFIG] GIGACHAT: {'OK' if GIGACHAT_AUTH_KEY else 'MISSING'}", flush=True)
-print(f"[CONFIG] CHANNEL_ID: {CHANNEL_ID or 'MISSING'}", flush=True)
 print(f"[CONFIG] CHAT_ID: {CHAT_ID or 'MISSING'}", flush=True)
-print(f"[CONFIG] CHANNEL_LINK: {'OK' if CHANNEL_LINK else 'MISSING'}", flush=True)
-print(f"[CONFIG] CHAT_LINK: {'OK' if CHAT_LINK else 'MISSING'}", flush=True)
 print(f"[CONFIG] ADMIN_ID: {ADMIN_ID}", flush=True)
 
-
-# ============================================================
-# БАЗА
-# ============================================================
 
 def get_conn():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -90,6 +79,11 @@ def init_db():
         tg_username TEXT DEFAULT '',
         registered_at INTEGER
     )""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS tagged_users (
+        tg_id INTEGER PRIMARY KEY,
+        game_nick TEXT,
+        tagged_at INTEGER
+    )""")
     cur.execute("""CREATE TABLE IF NOT EXISTS permissions (
         player_id INTEGER, perm TEXT, enabled INTEGER DEFAULT 0,
         PRIMARY KEY (player_id, perm))""")
@@ -106,10 +100,14 @@ def init_db():
 init_db()
 print("[DB] OK", flush=True)
 
+# Принудительная запись админа
+c = get_conn()
+c.cursor().execute(
+    "INSERT OR REPLACE INTO registered (tg_id, game_nick, tg_username, registered_at) VALUES (?, ?, ?, ?)",
+    (ADMIN_ID, ADMIN_NICK, "", int(time.time())))
+c.commit(); c.close()
+print(f"[INIT] Админ {ADMIN_NICK} (ID {ADMIN_ID}) в registered", flush=True)
 
-# ============================================================
-# ЛОГ
-# ============================================================
 
 def log_action(action, actor="", details=""):
     c = get_conn(); c.cursor().execute(
@@ -117,10 +115,6 @@ def log_action(action, actor="", details=""):
         (action, actor, details, int(time.time())))
     c.commit(); c.close()
 
-
-# ============================================================
-# РЕГИСТРАЦИЯ
-# ============================================================
 
 def is_registered(tg_id):
     c = get_conn(); cur = c.cursor()
@@ -135,10 +129,6 @@ def register_tg(tg_id, game_nick, tg_username=""):
         (tg_id, game_nick, tg_username, int(time.time())))
     c.commit(); c.close()
 
-
-# ============================================================
-# ИГРОКИ
-# ============================================================
 
 def get_player_by_nick(nick):
     c = get_conn(); cur = c.cursor()
@@ -213,73 +203,72 @@ def all_players():
 
 
 # ============================================================
-# АВТО-АДМИН
+# СИНХРОНИЗАЦИЯ ТЕГОВ (setChatMemberTag через прямой HTTP)
 # ============================================================
 
-def ensure_admin_player():
-    p = get_player_by_nick(ADMIN_NICK)
-    if not p:
-        add_player(ADMIN_NICK, "Глава")
-        register_player(ADMIN_NICK, ADMIN_ID, "")
-        register_tg(ADMIN_ID, ADMIN_NICK)
-        print(f"[INIT] Админ {ADMIN_NICK} добавлен как Глава", flush=True)
-    else:
-        if p[2] != ADMIN_ID or p[8] != 1:
-            register_player(ADMIN_NICK, ADMIN_ID, "")
-            register_tg(ADMIN_ID, ADMIN_NICK)
-        if p[4] != "Глава":
-            update_player(ADMIN_NICK, "rank", "Глава")
-    p = get_player_by_nick(ADMIN_NICK)
-    if p:
-        for perm, _ in PERMISSIONS:
-            set_permission(p[0], perm, 1)
-        print(f"[INIT] Все права выданы {ADMIN_NICK}", flush=True)
+def set_member_tag(tg_id, tag):
+    """Прямой вызов setChatMemberTag через requests."""
+    if not CHAT_ID:
+        return False
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/setChatMemberTag",
+            json={"chat_id": CHAT_ID, "user_id": tg_id, "tag": tag},
+            timeout=15
+        )
+        if r.status_code == 200:
+            return True
+        else:
+            print(f"[TAG] error {r.status_code}: {r.text[:200]}", flush=True)
+            return False
+    except Exception as e:
+        print(f"[TAG] exception: {e}", flush=True)
+        return False
 
 
-# ============================================================
-# ПРОВЕРКА ПОДПИСКИ
-# ============================================================
-
-def check_subscription(user_id):
-    results = {}
-    for name, chat_id in [("channel", CHANNEL_ID), ("chat", CHAT_ID)]:
-        if not chat_id:
-            results[name] = True
-            continue
+def sync_tags_loop():
+    """Раз в TAG_SYNC_INTERVAL секунд синхронизирует теги с базой."""
+    while True:
         try:
-            member = bot.get_chat_member(chat_id, user_id)
-            print(f"[SUB] {name}: {member.status}", flush=True)
-            results[name] = member.status in ('creator', 'administrator', 'member')
+            c = get_conn(); cur = c.cursor()
+            cur.execute("SELECT tg_id, game_nick FROM registered")
+            registered = dict(cur.fetchall())
+            cur.execute("SELECT tg_id, game_nick FROM tagged_users")
+            tagged = dict(cur.fetchall())
+            c.close()
+
+            # Ставим теги зарегистрированным, кто в чате
+            for tg_id, nick in registered.items():
+                try:
+                    member = bot.get_chat_member(CHAT_ID, tg_id)
+                    if member.status in ('creator', 'administrator', 'member'):
+                        tag = nick[:16]
+                        if set_member_tag(tg_id, tag):
+                            c = get_conn()
+                            c.cursor().execute(
+                                "INSERT OR REPLACE INTO tagged_users (tg_id, game_nick, tagged_at) VALUES (?, ?, ?)",
+                                (tg_id, nick, int(time.time())))
+                            c.commit(); c.close()
+                            print(f"[TAG] set '{tag}' for {tg_id}", flush=True)
+                except Exception as e:
+                    print(f"[TAG] check {tg_id}: {e}", flush=True)
+
+            # Снимаем теги с тех, кого удалили из базы
+            for tg_id, nick in tagged.items():
+                if tg_id not in registered:
+                    try:
+                        set_member_tag(tg_id, "")
+                        c = get_conn()
+                        c.cursor().execute("DELETE FROM tagged_users WHERE tg_id=?", (tg_id,))
+                        c.commit(); c.close()
+                        print(f"[TAG] removed tag from {tg_id} ({nick})", flush=True)
+                    except Exception as e:
+                        print(f"[TAG] remove {tg_id}: {e}", flush=True)
+
         except Exception as e:
-            print(f"[SUB] {name} error: {e}", flush=True)
-            results[name] = False
-    return results
+            print(f"[TAG] loop error: {e}", flush=True)
 
-
-def send_subscription_gate(chat_id, user_id):
-    subs = check_subscription(user_id)
-    missing = []
-    if not subs.get("channel"):
-        missing.append("📺 канал")
-    if not subs.get("chat"):
-        missing.append("💬 чат")
-
-    if not missing:
-        show_main_menu(chat_id)
-        return
-
-    m = telebot.types.InlineKeyboardMarkup()
-    if not subs.get("channel") and CHANNEL_LINK:
-        m.add(telebot.types.InlineKeyboardButton("📺 Подписаться на канал", url=CHANNEL_LINK))
-    if not subs.get("chat") and CHAT_LINK:
-        m.add(telebot.types.InlineKeyboardButton("💬 Вступить в чат", url=CHAT_LINK))
-    m.add(telebot.types.InlineKeyboardButton("✅ Я подписался", callback_data="check_subs"))
-
-    bot.send_message(chat_id,
-        f"⚠️ <b>Для доступа нужно подписаться:</b>\n\n"
-        f"Не хватает: {', '.join(missing)}\n\n"
-        f"Нажми кнопки ниже, а потом «✅ Я подписался».",
-        parse_mode='HTML', reply_markup=m)
+        time.sleep(TAG_SYNC_INTERVAL)
 
 
 # ============================================================
@@ -317,7 +306,6 @@ def ai_ask(prompt):
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
             json={"model": "GigaChat-2", "messages": [{"role": "user", "content": prompt}], "max_tokens": 300},
             verify=False, timeout=30)
-        print(f"[AI] {r.status_code}", flush=True)
         data = r.json()
         return data.get("choices", [{}])[0].get("message", {}).get("content", "Нет ответа")
     except Exception as e:
@@ -358,8 +346,22 @@ def notify_admin(t):
 
 
 # ============================================================
-# ГЛАВНОЕ МЕНЮ
+# ПРОВЕРКА ПОДПИСКИ
 # ============================================================
+
+def check_subscription(user_id):
+    results = {}
+    for name, chat_id in [("channel", CHANNEL_ID), ("chat", CHAT_ID)]:
+        if not chat_id:
+            results[name] = True
+            continue
+        try:
+            member = bot.get_chat_member(chat_id, user_id)
+            results[name] = member.status in ('creator', 'administrator', 'member')
+        except Exception:
+            results[name] = False
+    return results
+
 
 def show_main_menu(chat_id):
     nick = is_registered(chat_id)
@@ -381,9 +383,26 @@ def show_main_menu(chat_id):
         parse_mode='HTML', reply_markup=m)
 
 
-# ============================================================
-# КОМАНДЫ В ЧАТЕ
-# ============================================================
+def send_subscription_gate(chat_id, user_id):
+    subs = check_subscription(user_id)
+    missing = []
+    if not subs.get("channel"):
+        missing.append("📺 канал")
+    if not subs.get("chat"):
+        missing.append("💬 чат")
+    if not missing:
+        show_main_menu(chat_id)
+        return
+    m = telebot.types.InlineKeyboardMarkup()
+    if not subs.get("channel") and CHANNEL_LINK:
+        m.add(telebot.types.InlineKeyboardButton("📺 Подписаться на канал", url=CHANNEL_LINK))
+    if not subs.get("chat") and CHAT_LINK:
+        m.add(telebot.types.InlineKeyboardButton("💬 Вступить в чат", url=CHAT_LINK))
+    m.add(telebot.types.InlineKeyboardButton("✅ Я подписался", callback_data="check_subs"))
+    bot.send_message(chat_id,
+        f"⚠️ <b>Для доступа нужно подписаться:</b>\n\nНе хватает: {', '.join(missing)}\n\n"
+        f"Нажми кнопки ниже, а потом «✅ Я подписался».",
+        parse_mode='HTML', reply_markup=m)
 
 @bot.message_handler(commands=['help'])
 def cmd_help(message):
@@ -391,20 +410,16 @@ def cmd_help(message):
         return
     bot.reply_to(message,
         "📋 <b>Команды</b>\n\n"
-        "/ai вопрос — ИИ\n"
-        "/ai сколько игроков\n"
-        "/ai ники\n"
-        "/ai Ник репутация\n"
-        "/ai кто может добавлять\n"
-        "/me — профиль\n"
-        "/clan — список клана\n"
-        "/help — справка",
+        "/ai вопрос — ИИ\n/ai сколько игроков\n/ai ники\n/ai Ник репутация\n"
+        "/ai кто может добавлять\n/me — профиль\n/clan — список клана\n/help — справка",
         parse_mode='HTML')
 
 
 @bot.message_handler(commands=['me'])
 def cmd_me(message):
     nick = is_registered(message.from_user.id)
+    if not nick and message.from_user.id == ADMIN_ID:
+        nick = ADMIN_NICK
     if not nick:
         bot.reply_to(message, "❌ Ты не зарегистрирован.")
         return
@@ -414,9 +429,8 @@ def cmd_me(message):
     perms = get_permissions(p[0])
     perm_text = "\n".join([f"{'✅' if perms.get(k, 0) else '❌'} {v}" for k, v in PERMISSIONS])
     bot.reply_to(message,
-        f"👤 <b>{p[1]}</b>\n🎖 Ранг: {p[4]}\n⭐ Репутация: {p[5]}\n💰 Казна: {p[6]}\n\n"
-        f"<b>Обо мне:</b>\n"
-        f"📝 {p[15] or '—'}\n🤝 {p[12] or '—'}\n🛠 {p[13] or '—'}\n❤️ {p[14] or '—'}\n\n"
+        f"👤 <b>{p[1]}</b>\n🏷 Тег: {p[3] or '—'}\n🎖 Ранг: {p[4]}\n⭐ Репутация: {p[5]}\n💰 Казна: {p[6]}\n\n"
+        f"<b>Обо мне:</b>\n📝 {p[15] or '—'}\n🤝 {p[12] or '—'}\n🛠 {p[13] or '—'}\n❤️ {p[14] or '—'}\n\n"
         f"<b>Права:</b>\n{perm_text}",
         parse_mode='HTML')
 
@@ -430,7 +444,8 @@ def cmd_clan(message):
     lines = [f"🏰 <b>{CLAN_NAME}</b> — {len(players)} игроков\n"]
     for p in players:
         status = "✅" if p[8] else "⏳"
-        lines.append(f"{status} {p[1]} — {p[4]} ⭐{p[5]}")
+        tag = p[3] or "—"
+        lines.append(f"{status} {p[1]} {tag} — {p[4]} ⭐{p[5]}")
     bot.reply_to(message, "\n".join(lines), parse_mode='HTML')
 
 
@@ -443,6 +458,8 @@ def cmd_ai(message):
         bot.reply_to(message, "🤖 " + ai_ask("Привет! Чем помочь?"))
         return
     nick = is_registered(message.from_user.id)
+    if not nick and message.from_user.id == ADMIN_ID:
+        nick = ADMIN_NICK
     if not nick:
         bot.reply_to(message, "❌ Ты не зарегистрирован.")
         return
@@ -460,7 +477,7 @@ def cmd_ai(message):
         return
     if "ники" in low or "список" in low:
         players = all_players()
-        nicks = ", ".join([x[1] for x in players]) if players else "пусто"
+        nicks = ", ".join([f"{x[1]} ({x[3] or '—'})" for x in players]) if players else "пусто"
         bot.reply_to(message, f"📝 Ники: {nicks}")
         return
     if "репутация" in low:
@@ -498,13 +515,11 @@ def cmd_ai(message):
     bot.reply_to(message, "🤖 " + ai_ask(args))
 
 
-# ============================================================
-# РЕГИСТРАЦИЯ + АНКЕТА
-# ============================================================
-
 @bot.message_handler(commands=['start'])
 def start(message):
     nick = is_registered(message.from_user.id)
+    if not nick and message.from_user.id == ADMIN_ID:
+        nick = ADMIN_NICK
     if nick:
         send_subscription_gate(message.chat.id, message.from_user.id)
         return
@@ -555,8 +570,13 @@ def cb_approve(c):
     if not r:
         bot.answer_callback_query(c.id, "Не найден"); return
     nick = r[0]
-    register_player(nick, tg_id, "")
-    register_tg(tg_id, nick)
+    try:
+        chat = bot.get_chat(tg_id)
+        uname = f"@{chat.username}" if chat.username else ""
+    except Exception:
+        uname = ""
+    register_player(nick, tg_id, uname)
+    register_tg(tg_id, nick, uname)
     log_action("register", str(tg_id), nick)
     bot.answer_callback_query(c.id, "Одобрено")
     try:
@@ -600,14 +620,9 @@ def cb_check_subs(c):
         bot.answer_callback_query(c.id, "❌ Не подписался везде!", show_alert=True)
 
 
-# ============================================================
-# АНКЕТА
-# ============================================================
-
 def start_anketa(chat_id, nick):
     s = bot.send_message(chat_id,
-        "❓ <b>Вопрос 1 из 4</b>\n\n"
-        "Расскажи о себе — кто ты по игровому (например, «добрый, помогаю новичкам»):",
+        "❓ <b>Вопрос 1 из 4</b>\n\nРасскажи о себе — кто ты по игровому (например, «добрый, помогаю новичкам»):",
         parse_mode='HTML')
     bot.register_next_step_handler(s, anketa_self, nick)
 
@@ -615,82 +630,53 @@ def start_anketa(chat_id, nick):
 def anketa_self(message, nick):
     ans = (message.text or "").strip()
     if not ans:
-        bot.send_message(message.chat.id, "❌ Напиши ответ.")
-        return
+        bot.send_message(message.chat.id, "❌ Напиши ответ."); return
     update_player(nick, "about_self", ans[:300])
     s = bot.send_message(message.chat.id,
-        "❓ <b>Вопрос 2 из 4</b>\n\nБудешь помогать соклановцам? (да / нет / иногда)",
-        parse_mode='HTML')
+        "❓ <b>Вопрос 2 из 4</b>\n\nБудешь помогать соклановцам? (да / нет / иногда)", parse_mode='HTML')
     bot.register_next_step_handler(s, anketa_help, nick)
 
 
 def anketa_help(message, nick):
     ans = (message.text or "").strip()
     if not ans:
-        bot.send_message(message.chat.id, "❌ Напиши ответ.")
-        return
+        bot.send_message(message.chat.id, "❌ Напиши ответ."); return
     update_player(nick, "about_help", ans[:200])
     s = bot.send_message(message.chat.id,
-        "❓ <b>Вопрос 3 из 4</b>\n\nЧто ты умеешь? (например: PvP, стратегии, база)",
-        parse_mode='HTML')
+        "❓ <b>Вопрос 3 из 4</b>\n\nЧто ты умеешь? (например: PvP, стратегии, база)", parse_mode='HTML')
     bot.register_next_step_handler(s, anketa_skills, nick)
 
 
 def anketa_skills(message, nick):
     ans = (message.text or "").strip()
     if not ans:
-        bot.send_message(message.chat.id, "❌ Напиши ответ.")
-        return
+        bot.send_message(message.chat.id, "❌ Напиши ответ."); return
     update_player(nick, "about_skills", ans[:300])
     s = bot.send_message(message.chat.id,
-        "❓ <b>Вопрос 4 из 4</b>\n\nЧто ты любишь делать в игре?",
-        parse_mode='HTML')
+        "❓ <b>Вопрос 4 из 4</b>\n\nЧто ты любишь делать в игре?", parse_mode='HTML')
     bot.register_next_step_handler(s, anketa_likes, nick)
 
 
 def anketa_likes(message, nick):
     ans = (message.text or "").strip()
     if not ans:
-        bot.send_message(message.chat.id, "❌ Напиши ответ.")
-        return
+        bot.send_message(message.chat.id, "❌ Напиши ответ."); return
     update_player(nick, "about_likes", ans[:300])
-    bot.send_message(message.chat.id, "✅ Анкета заполнена! Теперь проверю подписку.",
-        parse_mode='HTML')
+    bot.send_message(message.chat.id, "✅ Анкета заполнена! Теперь проверю подписку.", parse_mode='HTML')
     send_subscription_gate(message.chat.id, message.from_user.id)
-
-# ============================================================
-# МЕНЮ-КНОПКИ
-# ============================================================
 
 @bot.callback_query_handler(func=lambda c: c.data == "menu")
 def cb_menu(c):
     bot.answer_callback_query(c.id)
-    nick = is_registered(c.from_user.id)
-    if not nick:
-        return
-    p = get_player_by_nick(nick)
-    if not p:
-        return
-    m = telebot.types.InlineKeyboardMarkup()
-    m.add(telebot.types.InlineKeyboardButton("👤 Мой профиль", callback_data="me"))
-    m.add(telebot.types.InlineKeyboardButton("🏰 Список клана", callback_data="clan_list"))
-    m.add(telebot.types.InlineKeyboardButton("🤖 Спросить ИИ", callback_data="ai_menu"))
-    m.add(telebot.types.InlineKeyboardButton("📢 Отправить пост в канал", callback_data="post_menu"))
-    m.add(telebot.types.InlineKeyboardButton("🚨 Жалоба", callback_data="report"))
-    if c.from_user.id == ADMIN_ID:
-        m.add(telebot.types.InlineKeyboardButton("👑 Админ-панель", callback_data="admin"))
-    try:
-        bot.edit_message_text(f"💎 <b>{CLAN_NAME}</b>\n\nВыбери действие 👇",
-            chat_id=c.message.chat.id, message_id=c.message.message_id,
-            parse_mode='HTML', reply_markup=m)
-    except Exception:
-        pass
+    show_main_menu(c.from_user.id)
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "me")
 def cb_me(c):
     bot.answer_callback_query(c.id)
     nick = is_registered(c.from_user.id)
+    if not nick and c.from_user.id == ADMIN_ID:
+        nick = ADMIN_NICK
     if not nick:
         return
     p = get_player_by_nick(nick)
@@ -701,9 +687,8 @@ def cb_me(c):
     m = telebot.types.InlineKeyboardMarkup().add(telebot.types.InlineKeyboardButton("⬅️ В меню", callback_data="menu"))
     try:
         bot.edit_message_text(
-            f"👤 <b>{p[1]}</b>\n🎖 Ранг: {p[4]}\n⭐ Репутация: {p[5]}\n💰 Казна: {p[6]}\n\n"
-            f"<b>Обо мне:</b>\n"
-            f"📝 {p[15] or '—'}\n🤝 {p[12] or '—'}\n🛠 {p[13] or '—'}\n❤️ {p[14] or '—'}\n\n"
+            f"👤 <b>{p[1]}</b>\n🏷 Тег: {p[3] or '—'}\n🎖 Ранг: {p[4]}\n⭐ Репутация: {p[5]}\n💰 Казна: {p[6]}\n\n"
+            f"<b>Обо мне:</b>\n📝 {p[15] or '—'}\n🤝 {p[12] or '—'}\n🛠 {p[13] or '—'}\n❤️ {p[14] or '—'}\n\n"
             f"<b>Права:</b>\n{perm_lines}\n\n<b>Заметки админа:</b> {p[7] or '—'}",
             chat_id=c.message.chat.id, message_id=c.message.message_id,
             parse_mode='HTML', reply_markup=m)
@@ -721,7 +706,7 @@ def cb_clan_list(c):
     m.add(telebot.types.InlineKeyboardButton("⬅️ В меню", callback_data="menu"))
     lines = [f"🏰 <b>{CLAN_NAME}</b> — {len(players)} игроков\n"]
     for p in players:
-        lines.append(f"{'✅' if p[8] else '⏳'} {p[1]} — {p[4]} ⭐{p[5]}")
+        lines.append(f"{'✅' if p[8] else '⏳'} {p[1]} {p[3] or '—'} — {p[4]} ⭐{p[5]}")
     try:
         bot.edit_message_text("\n".join(lines), chat_id=c.message.chat.id,
             message_id=c.message.message_id, parse_mode='HTML', reply_markup=m)
@@ -735,17 +720,17 @@ def cb_pinfo(c):
     pid = int(c.data.split("_")[1])
     c2 = get_conn(); cur = c2.cursor()
     cur.execute("""SELECT game_nick, rank, reputation, treasury, notes, registered,
-        about_self, about_help, about_skills, about_likes FROM players WHERE id=?""", (pid,))
+        about_self, about_help, about_skills, about_likes, tg_username FROM players WHERE id=?""", (pid,))
     r = cur.fetchone(); c2.close()
     if not r:
         return
+    tag = r[10] or "—"
     m = telebot.types.InlineKeyboardMarkup().add(telebot.types.InlineKeyboardButton("⬅️ Назад", callback_data="clan_list"))
     try:
         bot.edit_message_text(
-            f"👤 <b>{r[0]}</b>\n🎖 {r[1]}\n⭐ {r[2]}\n💰 {r[3]}\n"
+            f"👤 <b>{r[0]}</b>\n🏷 Тег: {tag}\n🎖 {r[1]}\n⭐ {r[2]}\n💰 {r[3]}\n"
             f"{'✅ Зарегистрирован' if r[5] else '⏳ Не зарегистрирован'}\n\n"
-            f"<b>Обо мне:</b>\n"
-            f"📝 {r[6] or '—'}\n🤝 {r[7] or '—'}\n🛠 {r[8] or '—'}\n❤️ {r[9] or '—'}\n\n"
+            f"<b>Обо мне:</b>\n📝 {r[6] or '—'}\n🤝 {r[7] or '—'}\n🛠 {r[8] or '—'}\n❤️ {r[9] or '—'}\n\n"
             f"<b>Заметки:</b> {r[4] or '—'}",
             chat_id=c.message.chat.id, message_id=c.message.message_id,
             parse_mode='HTML', reply_markup=m)
@@ -790,7 +775,7 @@ def cb_ai_count(c):
 def cb_ai_nicks(c):
     bot.answer_callback_query(c.id)
     players = all_players()
-    nicks = "\n".join([f"• {x[1]}" for x in players]) if players else "пусто"
+    nicks = "\n".join([f"• {x[1]} ({x[3] or '—'})" for x in players]) if players else "пусто"
     m = telebot.types.InlineKeyboardMarkup().add(telebot.types.InlineKeyboardButton("⬅️ Назад", callback_data="ai_menu"))
     try:
         bot.edit_message_text(f"📝 Ники:\n{nicks}",
@@ -833,6 +818,8 @@ def cb_ai_rep(c):
 def cb_ai_free(c):
     bot.answer_callback_query(c.id)
     nick = is_registered(c.from_user.id)
+    if not nick and c.from_user.id == ADMIN_ID:
+        nick = ADMIN_NICK
     if not nick:
         return
     s = bot.send_message(c.message.chat.id, "💬 Напиши свой вопрос:")
@@ -841,6 +828,8 @@ def cb_ai_free(c):
 
 def process_ai_free(message):
     nick = is_registered(message.from_user.id)
+    if not nick and message.from_user.id == ADMIN_ID:
+        nick = ADMIN_NICK
     if not nick:
         return
     p = get_player_by_nick(nick)
@@ -889,6 +878,8 @@ def process_ai_free(message):
 def cb_post_menu(c):
     bot.answer_callback_query(c.id)
     nick = is_registered(c.from_user.id)
+    if not nick and c.from_user.id == ADMIN_ID:
+        nick = ADMIN_NICK
     if not nick:
         return
     p = get_player_by_nick(nick)
@@ -908,6 +899,8 @@ def cb_post_menu(c):
 
 def process_post(message):
     nick = is_registered(message.from_user.id)
+    if not nick and message.from_user.id == ADMIN_ID:
+        nick = ADMIN_NICK
     if not nick:
         return
     p = get_player_by_nick(nick)
@@ -950,6 +943,8 @@ def process_post(message):
 def cb_report(c):
     bot.answer_callback_query(c.id)
     nick = is_registered(c.from_user.id)
+    if not nick and c.from_user.id == ADMIN_ID:
+        nick = ADMIN_NICK
     if not nick:
         bot.send_message(c.message.chat.id, "❌ Ты не зарегистрирован.")
         return
@@ -1151,7 +1146,7 @@ def cb_adm_p(c):
     pid = int(c.data.split("_")[2])
     c2 = get_conn(); cur = c2.cursor()
     cur.execute("""SELECT game_nick, rank, reputation, treasury, notes, registered,
-        about_self, about_help, about_skills, about_likes FROM players WHERE id=?""", (pid,))
+        about_self, about_help, about_skills, about_likes, tg_username FROM players WHERE id=?""", (pid,))
     r = cur.fetchone(); c2.close()
     if not r:
         return
@@ -1165,7 +1160,7 @@ def cb_adm_p(c):
     m.add(telebot.types.InlineKeyboardButton("⬅️ Назад", callback_data="adm_list"))
     try:
         bot.edit_message_text(
-            f"👤 <b>{r[0]}</b>\n🎖 {r[1]}\n⭐ {r[2]}\n💰 {r[3]}\n"
+            f"👤 <b>{r[0]}</b>\n🏷 Тег: {r[10] or '—'}\n🎖 {r[1]}\n⭐ {r[2]}\n💰 {r[3]}\n"
             f"{'✅' if r[5] else '⏳'}\n\n"
             f"<b>Обо мне:</b>\n📝 {r[6] or '—'}\n🤝 {r[7] or '—'}\n🛠 {r[8] or '—'}\n❤️ {r[9] or '—'}\n\n"
             f"<b>Заметки:</b> {r[4] or '—'}",
@@ -1412,11 +1407,35 @@ def cb_adm_export(c):
 
 
 # ============================================================
-# ЗАПУСК
+# АВТО-АДМИН + СИНХРОНИЗАЦИЯ ТЕГОВ + ЗАПУСК
 # ============================================================
+
+def ensure_admin_player():
+    p = get_player_by_nick(ADMIN_NICK)
+    if not p:
+        add_player(ADMIN_NICK, "Глава")
+        register_player(ADMIN_NICK, ADMIN_ID, "")
+        register_tg(ADMIN_ID, ADMIN_NICK)
+        print(f"[INIT] Админ {ADMIN_NICK} добавлен как Глава", flush=True)
+    else:
+        if p[2] != ADMIN_ID or p[8] != 1:
+            register_player(ADMIN_NICK, ADMIN_ID, "")
+            register_tg(ADMIN_ID, ADMIN_NICK)
+        if p[4] != "Глава":
+            update_player(ADMIN_NICK, "rank", "Глава")
+    p = get_player_by_nick(ADMIN_NICK)
+    if p:
+        for perm, _ in PERMISSIONS:
+            set_permission(p[0], perm, 1)
+        print(f"[INIT] Все права выданы {ADMIN_NICK}", flush=True)
+
 
 ensure_admin_player()
 print("[INIT] Админ готов", flush=True)
+
+# Поток синхронизации тегов
+threading.Thread(target=sync_tags_loop, daemon=True).start()
+print("[INIT] Поток тегов запущен (раз в 60 сек)", flush=True)
 
 print("[BOT] polling...", flush=True)
 while True:
