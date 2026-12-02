@@ -1,4 +1,4 @@
-"""MakaCore v2 bridge. Single process, one configured Minecraft server."""
+"""MakaCore v2 bridge. Single process, multiple configured Minecraft servers."""
 import asyncio
 import hmac
 import json
@@ -43,7 +43,11 @@ def settings():
         raise RuntimeError('PUBLIC_URL must be an HTTPS origin')
     if len(s['API_SECRET']) < 32 or not re.fullmatch(r'[A-Za-z0-9_-]{32,256}', s['WEBHOOK_SECRET']) or same(s['API_SECRET'], s['WEBHOOK_SECRET']):
         raise RuntimeError('Use two separate strong secrets')
-    s['SERVER_ID'] = os.getenv('SERVER_ID', 'survival')
+    s['SERVER_ID'] = os.getenv('SERVER_ID', 'survival')  # legacy database owner
+    raw = os.getenv('SERVER_IDS', 'survival,lobby,auth')
+    s['SERVER_IDS'] = tuple(dict.fromkeys(v.strip() for v in raw.split(',') if v.strip()))
+    if not s['SERVER_IDS'] or len(s['SERVER_IDS']) > 16 or any(not ID.fullmatch(v) for v in s['SERVER_IDS']):
+        raise RuntimeError('Invalid SERVER_IDS')
     s['DATABASE_PATH'] = os.getenv('DATABASE_PATH', 'data/makacore.db')
     s['ENABLE_PLAYER_LINKING'] = os.getenv('ENABLE_PLAYER_LINKING', 'false').lower() == 'true'
     s['ENABLE_PLAYER_2FA'] = os.getenv('ENABLE_PLAYER_2FA', 'false').lower() == 'true'
@@ -56,8 +60,9 @@ def settings():
 class Bridge:
     def __init__(self, cfg, http):
         self.cfg, self.http = cfg, http
-        self.ws = None
-        self.lock = asyncio.Lock()
+        self.sockets = {}
+        self.sessions = {}
+        self.locks = {sid: asyncio.Lock() for sid in cfg['SERVER_IDS']}
         self.telegram_lock = asyncio.Lock()
         self.wake = asyncio.Event()
         self.next_send = 0.0
@@ -82,7 +87,19 @@ class Bridge:
         UPDATE events SET state='uncertain', error='restart during send' WHERE state='sending';
         UPDATE commands SET state='uncertain' WHERE state='sent';
         ''')
-        self.db.commit()
+        # Upgrade the old single-server database transactionally. Old challenges
+        # are invalidated because their live connection cannot be established.
+        with self.db:
+            cols = {r[1] for r in self.db.execute('PRAGMA table_info(events)')}
+            if 'server' not in cols:
+                self.db.execute("ALTER TABLE events ADD COLUMN server TEXT NOT NULL DEFAULT ''")
+                legacy = cfg['SERVER_ID']
+                self.db.execute("UPDATE commands SET event_id=? || ':' || event_id WHERE event_id IS NOT NULL", (legacy,))
+                self.db.execute("UPDATE events SET id=? || ':' || id, server=?", (legacy,legacy))
+            if 'session' not in cols:
+                self.db.execute("ALTER TABLE events ADD COLUMN session TEXT NOT NULL DEFAULT ''")
+            self.db.execute("UPDATE events SET state='expired',code=NULL,text='' WHERE code IS NOT NULL AND state IN ('queued','delivered','sending','uncertain')")
+            self.db.execute('CREATE INDEX IF NOT EXISTS event_server_code ON events(server,chat,code,created)')
 
     async def telegram(self, method, data, deadline=None):
         # Never log HTTP exceptions/URLs: the URL contains the bot token.
@@ -121,10 +138,11 @@ class Bridge:
     async def reply(self, chat, text, deadline=None):
         return await self.telegram('sendMessage', {'chat_id': chat, 'text': text[:3800]}, deadline)
 
-    def accept_event(self, m):
+    def accept_event(self, server, m):
         eid, name = m.get('id'), m.get('name')
         if not isinstance(eid, str) or not ID.fullmatch(eid) or not isinstance(name, str) or len(name) > 80:
             return False
+        eid = server + ':' + eid
         if self.db.execute('SELECT 1 FROM events WHERE id=?', (eid,)).fetchone():
             return True
         if self.db.execute("SELECT count(*) FROM events WHERE state IN ('queued','sending')").fetchone()[0] >= MAX_PENDING:
@@ -143,15 +161,16 @@ class Bridge:
             if match:
                 if not self.cfg['ENABLE_PLAYER_2FA']:
                     # Do not transmit a login code when player 2FA is disabled.
-                    return self.record_ignored(eid, name, chat)
+                    return self.record_ignored(eid, name, chat, server)
                 code = match.group(1)
+                text = re.sub(r'/confirm\s+([0-9]{6})(?![0-9])', r'/confirm ' + server + r' \1', text)
         elif name == 'confirm_request':
             c = payload.get('code')
             if not isinstance(c, str) or not CODE.fullmatch(c):
                 return False
             code = c
             # Preserve the command and requester even if the plugin text is truncated.
-            text = ('Запрос подтверждения\nИгрок: ' + str(payload.get('player', '?'))[:80] + '\nКоманда: ' + str(payload.get('command', '?'))[:1000] + '\nПодтвердить: /approve ' + c + '\nНе одобрять: /reject ' + c)
+            text = ('Запрос подтверждения\nИгрок: ' + str(payload.get('player', '?'))[:80] + '\nКоманда: ' + str(payload.get('command', '?'))[:1000] + '\nПодтвердить: /approve ' + server + ' ' + c + '\nНе одобрять: /reject ' + server + ' ' + c)
         elif name == 'ban':
             # Never forward IP/HWID/UUID to Telegram.
             text = 'Блокировка: ' + str(payload.get('player_name', '?')) + '\nПричина: ' + str(payload.get('reason', 'не указана'))
@@ -159,14 +178,15 @@ class Bridge:
             text = 'Снятие блокировки (подробности в Minecraft).'
         if not text:
             text = 'Событие MakaCore: ' + name
+        text = '[' + server + '] ' + text
         with self.db:
-            self.db.execute('INSERT INTO events(id,name,chat,text,code,created,state) VALUES(?,?,?,?,?,?,?)', (eid,name,chat,text[:3500],code,time.time(),'queued'))
+            self.db.execute('INSERT INTO events(id,name,chat,text,code,created,state,server,session) VALUES(?,?,?,?,?,?,?,?,?)', (eid,name,chat,text[:3500],code,time.time(),'queued',server,self.sessions[server]))
         self.wake.set()
         return True
 
-    def record_ignored(self, eid, name, chat):
+    def record_ignored(self, eid, name, chat, server):
         with self.db:
-            self.db.execute("INSERT OR IGNORE INTO events(id,name,chat,text,created,state) VALUES(?,?,?,?,?,?)", (eid,name,chat,'',time.time(),'ignored'))
+            self.db.execute("INSERT OR IGNORE INTO events(id,name,chat,text,created,state,server) VALUES(?,?,?,?,?,?,?)", (eid,name,chat,'',time.time(),'ignored',server))
         return True
 
     async def worker(self):
@@ -214,18 +234,20 @@ class Bridge:
                 log.error('SQLite maintenance failed; will retry at next interval')
 
     async def socket(self, ws):
-        if ws.query_params.get('server') != self.cfg['SERVER_ID'] or not same(ws.headers.get('authorization'), 'Bearer '+self.cfg['API_SECRET']):
+        server = ws.query_params.get('server')
+        if server not in self.locks or not same(ws.headers.get('authorization'), 'Bearer '+self.cfg['API_SECRET']):
             await ws.close(code=1008)
             return
         await ws.accept()
         try:
             hello = await asyncio.wait_for(ws.receive_json(), 10)
-            if not isinstance(hello,dict) or hello.get('type') != 'hello' or hello.get('protocol') != 2 or not same(hello.get('token'),self.cfg['API_SECRET']):
+            if not isinstance(hello,dict) or hello.get('type') != 'hello' or hello.get('protocol') != 2 or hello.get('role') != server or not same(hello.get('token'),self.cfg['API_SECRET']):
                 await ws.close(code=1008)
                 return
-            async with self.lock:
-                old = self.ws
-                self.ws = ws
+            async with self.locks[server]:
+                old = self.sockets.get(server)
+                self.sockets[server] = ws
+                self.sessions[server] = uuid.uuid4().hex
                 if old is not None:
                     with suppress(Exception):
                         await asyncio.wait_for(old.close(code=1000), 2)
@@ -234,30 +256,31 @@ class Bridge:
                 m = await asyncio.wait_for(ws.receive_json(), 150)
                 if not isinstance(m,dict):
                     continue
-                async with self.lock:
-                    if self.ws is not ws:
+                async with self.locks[server]:
+                    if self.sockets.get(server) is not ws:
                         break
                     kind = m.get('type')
                     if kind == 'heartbeat':
                         await asyncio.wait_for(ws.send_json({'type':'heartbeat'}), 5)
-                    elif kind == 'event' and self.accept_event(m):
+                    elif kind == 'event' and self.accept_event(server, m):
                         await asyncio.wait_for(ws.send_json({'type':'event_ack','id':m['id']}), 5)
                     elif kind == 'result' and isinstance(m.get('id'), str):
-                        fut = self.pending.get(m['id'])
-                        if fut and not fut.done():
-                            fut.set_result(m.get('ok') is True)
+                        entry = self.pending.get(m['id'])
+                        if entry and entry[0] is ws and not entry[1].done():
+                            entry[1].set_result(m.get('ok') is True)
         except sqlite3.Error:
             log.error('SQLite error; event not acknowledged')
         except (WebSocketDisconnect, asyncio.TimeoutError, ValueError, RuntimeError):
             pass
         finally:
-            async with self.lock:
-                if self.ws is ws:
-                    self.ws = None
+            async with self.locks[server]:
+                if self.sockets.get(server) is ws:
+                    self.sockets.pop(server, None)
+                    self.sessions.pop(server, None)
             with suppress(Exception):
                 await ws.close()
 
-    async def command(self, chat, command, event_id=None):
+    async def command(self, chat, command, event_id=None, server=None):
         # Do not retry commands on ambiguous loss or reconnect. Java's result cache is volatile.
         if not re.fullmatch(r'(?:approve|confirm2fa) [0-9]{6}|linkcode [0-9]{6} [0-9]{1,20}', command):
             return 'Команда запрещена.'
@@ -269,9 +292,12 @@ class Bridge:
             return 'Привязка запрещена.'
         if command.startswith('confirm2fa ') and not self.cfg['ENABLE_PLAYER_2FA']:
             return 'Подтверждение входа отключено.'
+        if server not in self.locks:
+            return 'Неизвестный сервер.'
         cid = uuid.uuid4().hex
-        async with self.lock:
-            if self.ws is None:
+        async with self.locks[server]:
+            ws = self.sockets.get(server)
+            if ws is None:
                 return 'Minecraft не подключён. Команда не отправлена.'
             if len(self.pending) >= 32:
                 return 'Слишком много ожидающих команд.'
@@ -280,13 +306,13 @@ class Bridge:
                     if self.db.execute('SELECT 1 FROM commands WHERE event_id=?', (event_id,)).fetchone():
                         return 'Запрос уже обработан или отправлен.'
                     name = 'confirm_request' if command.startswith('approve ') else 'telegram_message'
-                    if not self.db.execute("SELECT 1 FROM events WHERE id=? AND chat=? AND name=? AND code=? AND state='delivered' AND created>?", (event_id,chat,name,command.split()[-1],time.time()-120)).fetchone():
-                        return 'Запрос уже истёк или отклонён.'
+                    if not self.db.execute("SELECT 1 FROM events WHERE id=? AND server=? AND session=? AND chat=? AND name=? AND code=? AND state='delivered' AND created>?", (event_id,server,self.sessions[server],chat,name,command.split()[-1],time.time()-120)).fetchone():
+                        return 'Запрос уже истёк, отклонён или относится к старому подключению.'
                 self.db.execute('INSERT INTO commands VALUES(?,?,?,?,?)', (cid,chat,event_id,time.time(),'sent'))
             fut = asyncio.get_running_loop().create_future()
-            self.pending[cid] = fut
+            self.pending[cid] = (ws, fut)
             try:
-                await asyncio.wait_for(self.ws.send_json({'type':'command','id':cid,'command':command}), 5)
+                await asyncio.wait_for(ws.send_json({'type':'command','id':cid,'command':command}), 5)
             except Exception:
                 self.pending.pop(cid,None)
                 with self.db:
@@ -327,30 +353,36 @@ class Bridge:
         if cmd in ('/start','/help','/admin'):
             msg = 'MakaCore'
             if self.cfg['ENABLE_PLAYER_LINKING'] and chat in self.cfg['LINK_IDS']:
-                msg += '\n/link КОД — привязка'
+                msg += '\n/link СЕРВЕР КОД — привязка'
             if self.cfg['ENABLE_PLAYER_2FA']:
-                msg += '\n/confirm КОД — подтвердить вход\nЕсли вход не ваш — не подтверждайте.'
+                msg += '\n/confirm СЕРВЕР КОД — подтвердить вход\nЕсли вход не ваш — не подтверждайте.'
             if admin:
-                msg += '\n/status — подключение\n/approve КОД — одобрить запрос\n/reject КОД — не одобрять\n/failed — ошибки уведомлений'
+                msg += '\n/status — подключение\n/approve СЕРВЕР КОД — одобрить запрос\n/reject СЕРВЕР КОД — не одобрять\n/failed — ошибки уведомлений'
             await self.reply(chat,msg)
         elif admin and cmd == '/status':
             counts = dict(self.db.execute('SELECT state,count(*) FROM events GROUP BY state').fetchall())
-            await self.reply(chat, f'Minecraft: {"подключён" if self.ws else "не подключён"}\nОчередь: {counts.get("queued",0)}\nОшибки: {sum(counts.get(k,0) for k in ("failed","uncertain","rate_limited"))}')
+            lines = [f'{sid}: {"подключён" if sid in self.sockets else "не подключён"}' for sid in self.cfg['SERVER_IDS']]
+            await self.reply(chat, 'Minecraft:\n'+'\n'.join(lines)+f'\nОчередь: {counts.get("queued",0)}\nОшибки: {sum(counts.get(k,0) for k in ("failed","uncertain","rate_limited"))}')
         elif admin and cmd == '/failed':
             rows=self.db.execute("SELECT id,name,error FROM events WHERE state IN ('failed','uncertain','rate_limited') ORDER BY created DESC LIMIT 10").fetchall()
             await self.reply(chat,'Последние ошибки доставки:\n'+'\n'.join(f'{r["name"]}: {r["error"]} ({r["id"]})' for r in rows) if rows else 'Ошибок доставки нет.')
-        elif cmd == '/link' and self.cfg['ENABLE_PLAYER_LINKING'] and chat in self.cfg['LINK_IDS'] and len(parts)==2 and CODE.fullmatch(parts[1]):
+        elif cmd == '/link' and self.cfg['ENABLE_PLAYER_LINKING'] and chat in self.cfg['LINK_IDS'] and len(parts)==3 and parts[1] in self.locks and CODE.fullmatch(parts[2]):
             if time.monotonic()-self.last_link < 15:
                 await self.reply(chat,'Повтори не раньше чем через 15 секунд.')
                 return
             self.last_link=time.monotonic()
-            await self.reply(chat,await self.command(chat,f'linkcode {parts[1]} {chat}'))
-        elif cmd in ('/approve','/reject','/confirm') and len(parts)==2 and CODE.fullmatch(parts[1]):
+            await self.reply(chat,await self.command(chat,f'linkcode {parts[2]} {chat}',server=parts[1]))
+        elif cmd in ('/approve','/reject','/confirm') and len(parts) in (2,3) and CODE.fullmatch(parts[-1]):
             is_admin_action=cmd in ('/approve','/reject')
             if (is_admin_action and not admin) or (not is_admin_action and not self.cfg['ENABLE_PLAYER_2FA']):
                 return
             name='confirm_request' if is_admin_action else 'telegram_message'
-            rows=self.db.execute("SELECT id FROM events WHERE chat=? AND name=? AND code=? AND created>? AND state='delivered' LIMIT 2",(chat,name,parts[1],time.time()-120)).fetchall()
+            code = parts[-1]
+            target = parts[1] if len(parts)==3 else None
+            if target is not None and target not in self.locks:
+                await self.reply(chat,'Неизвестный сервер.')
+                return
+            rows=self.db.execute("SELECT id,server FROM events WHERE chat=? AND name=? AND code=? AND created>? AND state='delivered' AND (? IS NULL OR server=?) LIMIT 2",(chat,name,code,time.time()-120,target,target)).fetchall()
             if len(rows)!=1:
                 await self.reply(chat,'Нет однозначного актуального запроса для этого чата.')
                 return
@@ -365,7 +397,7 @@ class Bridge:
                 await self.reply(chat,message)
                 return
             command={'/approve':'approve','/confirm':'confirm2fa'}[cmd]
-            await self.reply(chat,await self.command(chat,command+' '+parts[1],eid))
+            await self.reply(chat,await self.command(chat,command+' '+code,eid,server=rows[0]['server']))
         else:
             await self.reply(chat,'Команда недоступна. /help')
 
