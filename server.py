@@ -1,581 +1,637 @@
-"""MakaCore v2 bridge. Single process, multiple configured Minecraft servers."""
-import asyncio
-import hmac
-import json
-import logging
-import os
-import re
-import sqlite3
-import time
-import uuid
-from contextlib import asynccontextmanager, suppress
+#!/usr/bin/env python3
+"""MakaCraft Telegram bridge. One process; private bot chats only."""
+import asyncio, contextlib, hashlib, hmac, json, os, re, secrets, sqlite3, time, uuid
 from pathlib import Path
 from urllib.parse import urlsplit
+import logging
+from aiohttp import web, ClientSession, ClientTimeout
 
-import httpx
-import uvicorn
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException
-
-log = logging.getLogger('makacore')
-logging.getLogger('httpx').setLevel(logging.WARNING)
-logging.getLogger('httpcore').setLevel(logging.WARNING)
-CODE = re.compile(r'[0-9]{6}')
-ID = re.compile(r'[A-Za-z0-9_-]{1,80}')
-MAX_PENDING = 2000
-MAX_HISTORY = 20000
-MODES = {"standard": "Штатный режим", "allow": "Разрешить команды", "sleep": "Безопасный сон"}
-CATALOG = {'captcha': {'description': 'Ввод кода капчи', 'usage': '/captcha <код>'}, 'xran': {'description': 'Личное хранилище', 'usage': '/xran'}, 'ec': {'description': 'Эндер-сундук (свой или чужой для админа)', 'usage': '/ec [ник]'}, 'craft': {'usage': '/craft'}, 'loom': {'usage': '/loom'}, 'carttable': {'usage': '/carttable'}, 'grindstone': {'usage': '/grindstone'}, 'exps': {'description': 'Конвертация опыта в монеты', 'usage': '/exps <15|30|50|100|all>'}, 'pl1': {'description': 'Печка Шахтёра 1', 'usage': '/pl1'}, 'pl2': {'usage': '/pl2'}, 'pl3': {'usage': '/pl3'}, 'rtp': {'description': 'Случайная телепортация', 'usage': '/rtp'}, 'rtpmenu': {'description': 'Выбор измерения для случайной телепортации', 'usage': '/rtpmenu [world|world_nether|world_the_end]'}, 'sethome': {'usage': '/sethome [имя]'}, 'home': {'usage': '/home [имя]'}, 'delhome': {'usage': '/delhome <имя>'}, 'balanse': {'usage': '/balanse <ник>'}, 'ext': {'description': 'Потушить себя', 'usage': '/ext'}, 'near': {'description': 'Кто рядом (радиус 100)', 'usage': '/near'}, 'ptime': {'usage': '/ptime <day|night|reset|число>'}, 'pweather': {'usage': '/pweather <clear|rain|reset>'}, 'ignore': {'usage': '/ignore <ник>'}, 'seen': {'usage': '/seen <ник>'}, 'tpa': {'usage': '/tpa <ник>'}, 'tpahere': {'usage': '/tpahere <ник>'}, 'tpaccept': {'usage': '/tpaccept'}, 'tpdeny': {'usage': '/tpdeny'}, 'kit': {'description': 'Меню китов', 'usage': '/kit'}, 'grant': {'usage': '/grant <ник> <coins|nuggets|privilege|case|kit> <значение> [кол-во]', 'permission': 'makacore.admin'}, 'linkcode': {'usage': '/linkcode <код>', 'permission': 'makacore.admin'}, 'deny2fa': {'usage': '/deny2fa <код>', 'permission': 'makacore.admin'}, 'confirm2fa': {'usage': '/confirm2fa <код>', 'permission': 'makacore.admin'}, 'twofa': {'usage': '/twofa <on|off>'}, 'shop': {'description': 'Магазин за самородки', 'usage': '/shop'}, 'ah': {'description': 'Аукцион', 'usage': '/ah | /ah sell <цена> [coins|nuggets] | /ah my | /ah cancel <id> | /ah claim', 'aliases': ['auction']}, 'makaver': {'description': 'Показать сборку плагина', 'usage': '/makaver'}, 'servers': {'description': 'Меню выбора сервера сети', 'usage': '/servers'}, 'hub': {'description': 'Переход в Лобби', 'usage': '/hub', 'aliases': ['lobby']}, 'survival': {'description': 'Переход на сервер Выживания', 'usage': '/survival'}, 'admin': {'description': 'Админ-панель', 'usage': '/admin'}, 'buildlobby': {'description': 'Построить лобби-спавн', 'usage': '/buildlobby', 'permission': 'makacore.admin'}, 'logibot': {'description': 'Код авторизации через Telegram', 'usage': '/logibot'}, 'makabackup': {'description': 'Мощный бэкап миров (дедупликация, проверка, восстановление)', 'usage': '/makabackup <create [full]|list|verify <id>|restore <id>|prune|status>', 'aliases': ['mbackup'], 'permission': 'makacore.admin'}, 'blocklog': {'description': 'Лог изменений блоков и откат гриферства', 'usage': '/blocklog <rollback <ник> [мин]|inspect <ник>|purge <дней>|stats>', 'permission': 'makacore.admin'}, 'makaledger': {'description': 'Криптографический журнал (проверка целостности)', 'usage': '/makaledger <verify|status|anchor|trust>', 'aliases': ['ledger'], 'permission': 'makacore.admin'}, 'kill': {'usage': '/kill <ник> | /kill mobs peaceful|hostile|all', 'permission': 'makacore.admin'}, 'makareload': {'description': 'Перечитать config.yml', 'usage': '/makareload', 'permission': 'makacore.admin'}, 'approve': {'usage': '/approve <код>', 'permission': 'makacore.admin'}, 'serwarp': {'usage': '/serwarp <имя>', 'permission': 'makacore.admin'}, 'invsee': {'usage': '/invsee <ник>', 'permission': 'makacore.admin'}, 'repair': {'usage': '/repair [all]', 'permission': 'makacore.admin'}, 'feed': {'usage': '/feed', 'permission': 'makacore.admin'}, 'heal': {'usage': '/heal', 'permission': 'makacore.admin'}, 'day': {'usage': '/day', 'permission': 'makacore.admin'}, 'night': {'usage': '/night', 'permission': 'makacore.admin'}, 'tpaall': {'usage': '/tpaall', 'permission': 'makacore.admin'}, 'gm': {'usage': '/gm <0|1|2|3>', 'permission': 'makacore.admin'}, 'setspawnl': {'usage': '/setspawnl', 'permission': 'makacore.admin'}, 'border': {'usage': '/border <мир> <радиус>', 'permission': 'makacore.admin'}, 'case': {'usage': '/case set <donate|coins|nuggets> | /case key <ник> <тип> <кол-во>', 'permission': 'makacore.admin'}, 'ban': {'description': 'Забанить игрока (аккаунт) и уведомить Telegram-бота', 'usage': '/ban <ник> [причина]', 'permission': 'makacore.admin'}, 'banip': {'description': 'Забанить по IP и уведомить Telegram-бота', 'usage': '/banip <ник|IP> [причина]', 'permission': 'makacore.admin'}, 'banhwid': {'description': 'Забанить по HWID и уведомить Telegram-бота', 'usage': '/banhwid <ник|HWID> [причина]', 'permission': 'makacore.admin'}, 'unban': {'description': 'Снять бан по нику, UUID, IP или HWID', 'usage': '/unban <ник|UUID|IP|HWID>', 'permission': 'makacore.admin'}, 'hologram': {'description': 'Голограммы (текст + вращающийся предмет)', 'usage': '/hologram <create|add|set|remove|delete|list|tp|move|item|spawn|reload>', 'aliases': ['holo'], 'permission': 'makacore.admin'}, 'login': {'usage': '/login <пароль>'}, 'register': {'usage': '/register <пароль>'}}
-OK = "Команда обработана плагином. Фактический результат проверь в Minecraft."
-LOCAL_ONLY = {"captcha","login","register","linkcode","logibot","twofa","approve","confirm2fa","deny2fa"}
+NOW=lambda: int(time.time()*1000)
+NICK=re.compile(r'^[A-Za-z0-9_]{1,32}$')
+CODE=re.compile(r'^[a-f0-9]{32}$')
+SERVERS=('kapcha','lobbi-12','makakawo777-world')
+ALIASES={'auth':'kapcha','lobby':'lobbi-12','survival':'makakawo777-world'}
+MODES={'standard':'Штатный режим','allow':'Разрешить команды','sleep':'Безопасный сон'}
+CATALOG={'captcha': {'description': 'Ввод кода капчи', 'usage': '/captcha <код>'},
+ 'xran': {'description': 'Личное хранилище', 'usage': '/xran'},
+ 'ec': {'description': 'Эндер-сундук (свой или чужой для админа)', 'usage': '/ec [ник]'},
+ 'craft': {'usage': '/craft'},
+ 'loom': {'usage': '/loom'},
+ 'carttable': {'usage': '/carttable'},
+ 'grindstone': {'usage': '/grindstone'},
+ 'exps': {'description': 'Конвертация опыта в монеты', 'usage': '/exps <15|30|50|100|all>'},
+ 'pl1': {'description': 'Печка Шахтёра 1', 'usage': '/pl1'},
+ 'pl2': {'usage': '/pl2'},
+ 'pl3': {'usage': '/pl3'},
+ 'rtp': {'description': 'Случайная телепортация', 'usage': '/rtp'},
+ 'rtpmenu': {'description': 'Выбор измерения для случайной телепортации',
+             'usage': '/rtpmenu [world|world_nether|world_the_end]'},
+ 'sethome': {'usage': '/sethome [имя]'},
+ 'home': {'usage': '/home [имя]'},
+ 'delhome': {'usage': '/delhome <имя>'},
+ 'balanse': {'usage': '/balanse <ник>'},
+ 'ext': {'description': 'Потушить себя', 'usage': '/ext'},
+ 'near': {'description': 'Кто рядом (радиус 100)', 'usage': '/near'},
+ 'ptime': {'usage': '/ptime <day|night|reset|число>'},
+ 'pweather': {'usage': '/pweather <clear|rain|reset>'},
+ 'ignore': {'usage': '/ignore <ник>'},
+ 'seen': {'usage': '/seen <ник>'},
+ 'tpa': {'usage': '/tpa <ник>'},
+ 'tpahere': {'usage': '/tpahere <ник>'},
+ 'tpaccept': {'usage': '/tpaccept'},
+ 'tpdeny': {'usage': '/tpdeny'},
+ 'kit': {'description': 'Меню китов', 'usage': '/kit'},
+ 'grant': {'usage': '/grant <ник> <coins|nuggets|privilege|case|kit> <значение> [кол-во]',
+           'permission': 'makacore.admin'},
+ 'linkcode': {'usage': '/linkcode <код>', 'permission': 'makacore.admin'},
+ 'deny2fa': {'usage': '/deny2fa <код>', 'permission': 'makacore.admin'},
+ 'confirm2fa': {'usage': '/confirm2fa <код>', 'permission': 'makacore.admin'},
+ 'twofa': {'usage': '/twofa <on|off>'},
+ 'shop': {'description': 'Магазин за самородки', 'usage': '/shop'},
+ 'ah': {'description': 'Аукцион',
+        'usage': '/ah | /ah sell <цена> [coins|nuggets] | /ah my | /ah cancel <id> | /ah claim',
+        'aliases': ['auction']},
+ 'makaver': {'description': 'Показать сборку плагина', 'usage': '/makaver'},
+ 'servers': {'description': 'Меню выбора сервера сети', 'usage': '/servers'},
+ 'hub': {'description': 'Переход в Лобби', 'usage': '/hub', 'aliases': ['lobby']},
+ 'survival': {'description': 'Переход на сервер Выживания', 'usage': '/survival'},
+ 'admin': {'description': 'Админ-панель', 'usage': '/admin'},
+ 'buildlobby': {'description': 'Построить лобби-спавн',
+                'usage': '/buildlobby',
+                'permission': 'makacore.admin'},
+ 'logibot': {'description': 'Код авторизации через Telegram', 'usage': '/logibot'},
+ 'makabackup': {'description': 'Мощный бэкап миров (дедупликация, проверка, восстановление)',
+                'usage': '/makabackup <create [full]|list|verify <id>|restore <id>|prune|status>',
+                'aliases': ['mbackup'],
+                'permission': 'makacore.admin'},
+ 'blocklog': {'description': 'Лог изменений блоков и откат гриферства',
+              'usage': '/blocklog <rollback <ник> [мин]|inspect <ник>|purge <дней>|stats>',
+              'permission': 'makacore.admin'},
+ 'makaledger': {'description': 'Криптографический журнал (проверка целостности)',
+                'usage': '/makaledger <verify|status|anchor|trust>',
+                'aliases': ['ledger'],
+                'permission': 'makacore.admin'},
+ 'kill': {'usage': '/kill <ник> | /kill mobs peaceful|hostile|all', 'permission': 'makacore.admin'},
+ 'makareload': {'description': 'Перечитать config.yml',
+                'usage': '/makareload',
+                'permission': 'makacore.admin'},
+ 'approve': {'usage': '/approve <код>', 'permission': 'makacore.admin'},
+ 'serwarp': {'usage': '/serwarp <имя>', 'permission': 'makacore.admin'},
+ 'invsee': {'usage': '/invsee <ник>', 'permission': 'makacore.admin'},
+ 'repair': {'usage': '/repair [all]', 'permission': 'makacore.admin'},
+ 'feed': {'usage': '/feed', 'permission': 'makacore.admin'},
+ 'heal': {'usage': '/heal', 'permission': 'makacore.admin'},
+ 'day': {'usage': '/day', 'permission': 'makacore.admin'},
+ 'night': {'usage': '/night', 'permission': 'makacore.admin'},
+ 'tpaall': {'usage': '/tpaall', 'permission': 'makacore.admin'},
+ 'gm': {'usage': '/gm <0|1|2|3>', 'permission': 'makacore.admin'},
+ 'setspawnl': {'usage': '/setspawnl', 'permission': 'makacore.admin'},
+ 'border': {'usage': '/border <мир> <радиус>', 'permission': 'makacore.admin'},
+ 'case': {'usage': '/case set <donate|coins|nuggets> | /case key <ник> <тип> <кол-во>',
+          'permission': 'makacore.admin'},
+ 'ban': {'description': 'Забанить игрока (аккаунт) и уведомить Telegram-бота',
+         'usage': '/ban <ник> [причина]',
+         'permission': 'makacore.admin'},
+ 'banip': {'description': 'Забанить по IP и уведомить Telegram-бота',
+           'usage': '/banip <ник|IP> [причина]',
+           'permission': 'makacore.admin'},
+ 'banhwid': {'description': 'Забанить по HWID и уведомить Telegram-бота',
+             'usage': '/banhwid <ник|HWID> [причина]',
+             'permission': 'makacore.admin'},
+ 'unban': {'description': 'Снять бан по нику, UUID, IP или HWID',
+           'usage': '/unban <ник|UUID|IP|HWID>',
+           'permission': 'makacore.admin'},
+ 'hologram': {'description': 'Голограммы (текст + вращающийся предмет)',
+              'usage': '/hologram <create|add|set|remove|delete|list|tp|move|item|spawn|reload>',
+              'aliases': ['holo'],
+              'permission': 'makacore.admin'},
+ 'login': {'usage': '/login <пароль>'},
+ 'register': {'usage': '/register <пароль>'}}
+LOCAL_ONLY={'captcha','login','register','linkcode','logibot','twofa','approve','confirm2fa','deny2fa'}
 
 def game_command(text):
-    if not isinstance(text,str) or not text.startswith("/") or len(text)>900 or any(ord(c)<32 or 127<=ord(c)<=159 for c in text):return False
-    root=text[1:].split(" ",1)[0].lower()
-    return root in CATALOG and root not in LOCAL_ONLY
+ return isinstance(text,str) and text.startswith('/') and len(text)<=900 and not any(ord(c)<32 or 127<=ord(c)<=159 for c in text) and text[1:].split(' ',1)[0].lower() in CATALOG.keys()-LOCAL_ONLY
 
+DDL=("CREATE TABLE IF NOT EXISTS maka_tg_challenge (uuid VARCHAR(36) PRIMARY KEY, nonce VARCHAR(64) UNIQUE, expires BIGINT NOT NULL, status INT NOT NULL)","CREATE TABLE IF NOT EXISTS maka_tg_lock (uuid VARCHAR(36) PRIMARY KEY, locked INT NOT NULL)","CREATE TABLE IF NOT EXISTS maka_tg_reset (uuid VARCHAR(36) PRIMARY KEY, digest VARCHAR(64) NOT NULL, expires BIGINT NOT NULL)")
+class DB:
+ def __init__(self,cfg): self.cfg=cfg; self.mysql=cfg['type']=='mysql'
+ @contextlib.contextmanager
+ def tx(self,write=False):
+  if self.mysql:
+   import pymysql
+   con=pymysql.connect(host=self.cfg['host'],port=int(self.cfg.get('port',3306)),user=self.cfg['user'],password=os.environ['MAKA_DB_PASSWORD'],database=self.cfg['name'],autocommit=False,connect_timeout=3,read_timeout=4,write_timeout=4,charset='utf8mb4')
+  else:
+   con=sqlite3.connect(self.cfg['file'],timeout=3); con.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+  def q(sql,*args):
+   cur=con.cursor();cur.execute(sql.replace('?','%s') if self.mysql else sql,args);return cur
+  try: yield q;con.commit()
+  except BaseException: con.rollback();raise
+  finally: con.close()
+ def init(self):
+  with self.tx(True) as q:
+   for s in DDL:q(s)
+   q('SELECT uuid, name, balance, nuggets, coins FROM players WHERE 1=0');q('SELECT uuid,chat_id FROM telegram_links WHERE 1=0')
+ def profile(self,uid):
+  with self.tx() as q:return q('SELECT p.uuid,p.name,p.balance,p.nuggets,p.coins,COALESCE(l.locked,0) FROM players p JOIN telegram_links t ON t.uuid=p.uuid LEFT JOIN maka_tg_lock l ON l.uuid=p.uuid WHERE t.chat_id=?',str(uid)).fetchall()
+ def pending(self):
+  with self.tx() as q:return q('SELECT c.nonce,t.chat_id,p.name,c.expires FROM maka_tg_challenge c JOIN telegram_links t ON t.uuid=c.uuid JOIN players p ON p.uuid=c.uuid WHERE c.status=0 AND c.expires>?',NOW()).fetchall()
+ def link(self,uid,nonce):
+  if not CODE.fullmatch(nonce): return False
+  with self.tx(True) as q:
+   row=q('SELECT uuid FROM maka_tg_challenge WHERE nonce=? AND status=0 AND expires>?'+(' FOR UPDATE' if self.mysql else ''),nonce,NOW()).fetchone()
+   if not row:return False
+   uuid=row[0]
+   if q('SELECT uuid FROM maka_tg_lock WHERE uuid=? AND locked=1',uuid).fetchone():return False
+   if q('SELECT uuid FROM telegram_links WHERE uuid=?',uuid).fetchone() or q('SELECT uuid FROM telegram_links WHERE chat_id=?',str(uid)).fetchone():return False
+   if q('UPDATE maka_tg_challenge SET status=1 WHERE nonce=? AND status=0 AND expires>?',nonce,NOW()).rowcount!=1:return False
+   q('INSERT INTO telegram_links (uuid,chat_id,twofa,linked_at) VALUES (?,?,1,?)',uuid,str(uid),NOW());return True
+ def decide(self,uid,nonce,yes):
+  with self.tx(True) as q:
+   return q('UPDATE maka_tg_challenge SET status=? WHERE nonce=? AND status=0 AND expires>? AND uuid IN (SELECT uuid FROM telegram_links WHERE chat_id=?) AND uuid NOT IN (SELECT uuid FROM maka_tg_lock WHERE locked=1)',1 if yes else 2,nonce,NOW(),str(uid)).rowcount==1
+ def lock(self,uid,locked):
+  with self.tx(True) as q:
+   row=q('SELECT uuid FROM telegram_links WHERE chat_id=?',str(uid)).fetchone()
+   if not row or q('SELECT COUNT(*) FROM telegram_links WHERE chat_id=?',str(uid)).fetchone()[0]!=1:return None
+   uuid=row[0];q('DELETE FROM maka_tg_lock WHERE uuid=?',uuid);q('INSERT INTO maka_tg_lock VALUES (?,?)',uuid,int(locked))
+   if locked:q('UPDATE maka_tg_challenge SET status=2 WHERE uuid=? AND status IN (0,1)',uuid);q('DELETE FROM maka_tg_reset WHERE uuid=?',uuid)
+   return uuid
+ def reset(self,uid):
+  code=secrets.token_hex(16)
+  with self.tx(True) as q:
+   row=q('SELECT t.uuid FROM telegram_links t LEFT JOIN maka_tg_lock l ON l.uuid=t.uuid WHERE t.chat_id=? AND COALESCE(l.locked,0)=0',str(uid)).fetchone()
+   if not row or q('SELECT COUNT(*) FROM telegram_links WHERE chat_id=?',str(uid)).fetchone()[0]!=1:return None
+   q('DELETE FROM maka_tg_reset WHERE uuid=?',row[0]);q('INSERT INTO maka_tg_reset VALUES (?,?,?)',row[0],hashlib.sha256(code.encode()).hexdigest(),NOW()+300000)
+  return code
+ def bans(self):
+  with self.tx() as q:return q('SELECT player_name,reason FROM bans WHERE active=1 ORDER BY created_at DESC LIMIT 20').fetchall()
 
-def same(a, b):
-    return isinstance(a, str) and hmac.compare_digest(a.encode(), b.encode())
-
-
-def settings():
-    required = ('BOT_TOKEN', 'ADMIN_ID', 'PUBLIC_URL', 'API_SECRET', 'WEBHOOK_SECRET')
-    s = {k: os.environ.get(k, '') for k in required}
-    if not all(s.values()):
-        raise RuntimeError('Missing required environment variables: ' + ', '.join(k for k in required if not s[k]))
-    if any(v.startswith('REPLACE_WITH') for v in s.values()):
-        raise RuntimeError('Replace placeholder environment variables')
-    s['ADMIN_ID'] = int(s['ADMIN_ID'])
-    s['PUBLIC_URL'] = s['PUBLIC_URL'].rstrip('/')
-    u = urlsplit(s['PUBLIC_URL'])
-    if u.scheme != 'https' or not u.hostname or u.path or u.query or u.fragment or u.username:
-        raise RuntimeError('PUBLIC_URL must be an HTTPS origin')
-    if len(s['API_SECRET']) < 32 or not re.fullmatch(r'[A-Za-z0-9_-]{32,256}', s['WEBHOOK_SECRET']) or same(s['API_SECRET'], s['WEBHOOK_SECRET']):
-        raise RuntimeError('Use two separate strong secrets')
-    s['SERVER_ID'] = os.getenv('SERVER_ID', 'survival')  # legacy database owner
-    raw = os.getenv('SERVER_IDS', 'survival,lobby,auth')
-    s['SERVER_IDS'] = tuple(dict.fromkeys(v.strip() for v in raw.split(',') if v.strip()))
-    if not s['SERVER_IDS'] or len(s['SERVER_IDS']) > 16 or any(not ID.fullmatch(v) for v in s['SERVER_IDS']):
-        raise RuntimeError('Invalid SERVER_IDS')
-    s['DATABASE_PATH'] = os.getenv('DATABASE_PATH', 'data/makacore.db')
-    s['ENABLE_PLAYER_LINKING'] = os.getenv('ENABLE_PLAYER_LINKING', 'false').lower() == 'true'
-    s['ENABLE_PLAYER_2FA'] = os.getenv('ENABLE_PLAYER_2FA', 'false').lower() == 'true'
-    s['LINK_IDS'] = {s['ADMIN_ID']} | {int(v) for v in os.getenv('LINK_ALLOWED_IDS', '').split(',') if v.strip()}
-    if s['ADMIN_ID'] <= 0 or not ID.fullmatch(s['SERVER_ID']) or any(i <= 0 for i in s['LINK_IDS']):
-        raise RuntimeError('Invalid ADMIN_ID, SERVER_ID or LINK_ALLOWED_IDS')
-    return s
-
-
-class Bridge:
-    def __init__(self, cfg, http):
-        self.cfg, self.http = cfg, http
-        self.sockets = {}
-        self.sessions = {}
-        self.locks = {sid: asyncio.Lock() for sid in cfg['SERVER_IDS']}
-        self.telegram_lock = asyncio.Lock()
-        self.wake = asyncio.Event()
-        self.next_send = 0.0
-        self.pending = {}
-        self.last_link = float('-inf')
-        self.webhook_ready = False
-        self.mode_lock = asyncio.Lock()
-        self.mode_confirmed = {}
-        self.sync_tasks = set()
-        self.allow_ticket = None
-        path = cfg['DATABASE_PATH']
-        if path != ':memory:':
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path, timeout=1)
-        self.db.row_factory = sqlite3.Row
-        self.db.executescript('''
-        PRAGMA journal_mode=WAL;
-        PRAGMA synchronous=FULL;
-        PRAGMA secure_delete=ON;
-        CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY, name TEXT, chat INTEGER, text TEXT, code TEXT, created REAL, state TEXT, error TEXT DEFAULT '', message_id INTEGER);
-        CREATE INDEX IF NOT EXISTS event_state ON events(state,created);
-        CREATE INDEX IF NOT EXISTS event_challenge ON events(chat,code,created);
-        CREATE TABLE IF NOT EXISTS updates(id INTEGER PRIMARY KEY, created REAL);
-        CREATE TABLE IF NOT EXISTS commands(id TEXT PRIMARY KEY, chat INTEGER, event_id TEXT, created REAL, state TEXT);
-        CREATE INDEX IF NOT EXISTS command_created ON commands(created);
-        UPDATE events SET state='uncertain', error='restart during send' WHERE state='sending';
-        UPDATE commands SET state='uncertain' WHERE state='sent';
-        ''')
-        # Upgrade the old single-server database transactionally. Old challenges
-        # are invalidated because their live connection cannot be established.
-        with self.db:
-            cols = {r[1] for r in self.db.execute('PRAGMA table_info(events)')}
-            if 'server' not in cols:
-                self.db.execute("ALTER TABLE events ADD COLUMN server TEXT NOT NULL DEFAULT ''")
-                legacy = cfg['SERVER_ID']
-                self.db.execute("UPDATE commands SET event_id=? || ':' || event_id WHERE event_id IS NOT NULL", (legacy,))
-                self.db.execute("UPDATE events SET id=? || ':' || id, server=?", (legacy,legacy))
-            if 'session' not in cols:
-                self.db.execute("ALTER TABLE events ADD COLUMN session TEXT NOT NULL DEFAULT ''")
-            self.db.execute("UPDATE events SET state='expired',code=NULL,text='' WHERE code IS NOT NULL AND state IN ('queued','delivered','sending','uncertain')")
-            self.db.execute('CREATE INDEX IF NOT EXISTS event_server_code ON events(server,chat,code,created)')
-            if 'button' not in cols:
-                self.db.execute("ALTER TABLE events ADD COLUMN button TEXT")
-            self.db.execute('CREATE UNIQUE INDEX IF NOT EXISTS event_button ON events(button)')
-            self.db.execute('CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
-        saved = self.db.execute("SELECT value FROM settings WHERE key='mode'").fetchone()
-        self.desired_mode = saved[0] if saved and saved[0] in MODES else None
-
-    async def telegram(self, method, data, deadline=None):
-        # Never log HTTP exceptions/URLs: the URL contains the bot token.
-        async with self.telegram_lock:
-            for attempt in range(3):
-                wait = max(0, self.next_send - time.monotonic())
-                if wait > 10:
-                    return 'rate_limited', None
-                if deadline is not None and time.time() + wait >= deadline:
-                    return 'expired', None
-                await asyncio.sleep(wait)
-                if deadline is not None and time.time() >= deadline:
-                    return 'expired', None
-                self.next_send = time.monotonic() + 1.05
-                try:
-                    r = await self.http.post('https://api.telegram.org/bot' + self.cfg['BOT_TOKEN'] + '/' + method, json=data)
-                    j = r.json()
-                    if not isinstance(j, dict):
-                        return 'uncertain', None
-                except (httpx.HTTPError, ValueError):
-                    return 'uncertain', None
-                if r.status_code == 429 or j.get('error_code') == 429:
-                    try:
-                        delay = max(1, int(j.get('parameters', {}).get('retry_after', 1)))
-                    except (ValueError, TypeError, AttributeError):
-                        delay = 60
-                    self.next_send = max(self.next_send, time.monotonic() + delay)
-                    if delay > 10 or attempt == 2:
-                        return 'rate_limited', None
-                    continue
-                if r.is_success and j.get('ok') is True:
-                    return 'delivered', j.get('result')
-                return ('uncertain' if r.status_code >= 500 else 'failed'), None
-        return 'failed', None
-
-    async def reply(self, chat, text, deadline=None, keyboard=None):
-        data = {'chat_id': chat, 'text': text[:3800]}
-        if keyboard: data['reply_markup'] = {'inline_keyboard': keyboard}
-        return await self.telegram('sendMessage', data, deadline)
-
-    @staticmethod
-    def button(text, data):
-        return {'text': text, 'callback_data': data}
-
-    def menu(self):
-        b = self.button
-        return [[b('📊 Серверы','menu:status'), b('📚 Команды','menu:catalog')],
-                [b('✅ Разрешить команды','mode:askallow')],
-                [b('🔐 Штатный режим','mode:standard')],
-                [b('🌙 Безопасный сон','mode:sleep')],
-                [b('🔑 2FA / привязка','menu:2fa'),b('⚠️ Ошибки','menu:failed')]]
-
-    async def mode_sync(self, server):
-        async with self.mode_lock:
-            value = self.desired_mode
-            if value is None or server not in self.sockets: return False
-            if self.mode_confirmed.get(server)==(self.sessions.get(server),value):return True
-            session = self.sessions.get(server)
-            result = await self.command(self.cfg['ADMIN_ID'], 'makasecurity-mode '+value, server=server)
-            if result == OK and self.sessions.get(server) == session and self.desired_mode == value:
-                self.mode_confirmed[server] = (session,value)
-                return True
-            self.mode_confirmed.pop(server,None)
-            return False
-
-    async def set_mode(self, chat, value):
-        if chat != self.cfg['ADMIN_ID'] or value not in MODES: return
-        async with self.mode_lock:
-            with self.db:
-                self.db.execute("INSERT INTO settings(key,value) VALUES('mode',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(value,))
-                self.db.execute("UPDATE events SET state='expired',code=NULL,text='' WHERE code IS NOT NULL AND state IN ('queued','sending','delivered','uncertain')")
-            self.desired_mode=value
-            self.mode_confirmed.clear()
-            async def apply(server):
-                session=self.sessions.get(server)
-                if session is None: return server,False
-                result=await self.command(chat,'makasecurity-mode '+value,server=server)
-                success=result==OK and self.sessions.get(server)==session
-                if success:self.mode_confirmed[server]=(session,value)
-                return server,success
-            results=await asyncio.gather(*(apply(s) for s in self.cfg['SERVER_IDS']))
-        await self.reply(chat, MODES[value]+'\n'+'\n'.join(s+': '+('подтверждено' if ok else 'НЕ подтверждено; проверь подключение') for s,ok in results),keyboard=self.menu())
-
-    async def catalog(self, chat):
-        rows=['/'+name+' — '+str(info.get('usage','')).replace('\n',' ') for name,info in CATALOG.items()]
-        intro='Справочник всех '+str(len(rows))+' команд Java-плагина. /mc СЕРВЕР /команда — выполнить или запросить подтверждение от имени своего привязанного онлайн-администратора с включённой 2FA. Команды входа, привязки и подтверждения выполняются только в своих меню.\n'
-        msg=intro
-        for row in rows:
-            if len(msg)+len(row)>3500:
-                await self.reply(chat,msg);msg=''
-            msg+=row+'\n'
-        if msg:await self.reply(chat,msg)
-
-    async def twofa_help(self, chat):
-        await self.reply(chat,'2FA: /logibot в Minecraft, затем /link СЕРВЕР КОД в Telegram (разрешённым аккаунтам). После привязки /twofa on в игре. Вход подтверждается кнопкой в личном чате. Если это не ваш вход — отклоните.\nПривязка: '+('включена' if self.cfg['ENABLE_PLAYER_LINKING'] else 'отключена')+'; 2FA: '+('включена' if self.cfg['ENABLE_PLAYER_2FA'] else 'отключена'))
-
-    async def status(self,chat):
-        counts = dict(self.db.execute('SELECT state,count(*) FROM events GROUP BY state').fetchall())
-        lines=[]
-        for sid in self.cfg['SERVER_IDS']:
-            connected=sid in self.sockets
-            confirmed=self.mode_confirmed.get(sid)==(self.sessions.get(sid),self.desired_mode) and self.desired_mode is not None
-            lines.append(f'{sid}: {"подключён" if connected else "не подключён"}; режим: '+(MODES[self.desired_mode] if confirmed else 'не подтверждён'))
-        await self.reply(chat,'Minecraft:\n'+'\n'.join(lines)+f'\nОчередь: {counts.get("queued",0)}\nОшибки: {sum(counts.get(k,0) for k in ("failed","uncertain","rate_limited"))}',keyboard=self.menu())
-
-    async def failed(self,chat):
-        rows=self.db.execute("SELECT id,name,error FROM events WHERE state IN ('failed','uncertain','rate_limited') ORDER BY created DESC LIMIT 10").fetchall()
-        await self.reply(chat,'Последние ошибки доставки:\n'+'\n'.join(f'{r["name"]}: {r["error"]} ({r["id"]})' for r in rows) if rows else 'Ошибок доставки нет.')
-
-
-    def accept_event(self, server, m):
-        eid, name = m.get('id'), m.get('name')
-        if not isinstance(eid, str) or not ID.fullmatch(eid) or not isinstance(name, str) or len(name) > 80:
-            return False
-        eid = server + ':' + eid
-        if self.db.execute('SELECT 1 FROM events WHERE id=?', (eid,)).fetchone():
-            return True
-        if self.db.execute("SELECT count(*) FROM events WHERE state IN ('queued','sending')").fetchone()[0] >= MAX_PENDING:
-            return False  # no ACK: Java can retry while its own queue permits
-        text = m.get('text') if isinstance(m.get('text'), str) else ''
-        payload = m.get('payload') if isinstance(m.get('payload'), dict) else {}
-        chat, code = self.cfg['ADMIN_ID'], None
-        if name == 'login_request':
-            try:
-                chat=int(payload['chat_id']);c=payload['code']
-                if not 0<chat<2**63 or not isinstance(c,str) or not CODE.fullmatch(c):return False
-            except (KeyError,ValueError,TypeError):return False
-            if not self.cfg['ENABLE_PLAYER_2FA'] or self.desired_mode=='sleep':return self.record_ignored(eid,name,chat,server)
-            code=c
-            text='Подтвердите вход 2FA: '+str(payload.get('player','?'))[:80]+'\nЕсли это не вы, отклоните запрос.'
-        elif name == 'telegram_message':
-            try:
-                chat = int(payload['chat_id'])
-                if not 0 < chat < 2**63:
-                    return False
-            except (KeyError, ValueError, TypeError):
-                return False
-            if re.search(r'/confirm\s+([0-9]{6})(?![0-9])',text):
-                return self.record_ignored(eid,name,chat,server)
-        elif name == 'confirm_request':
-            if self.desired_mode=='sleep':return self.record_ignored(eid,name,chat,server)
-            c = payload.get('code')
-            if not isinstance(c, str) or not CODE.fullmatch(c):
-                return False
-            code = c
-            # Preserve the command and requester even if the plugin text is truncated.
-            text = ('Запрос подтверждения\nИгрок: ' + str(payload.get('player', '?'))[:80] + '\nКоманда: ' + str(payload.get('command', '?'))[:1000] + '\nПодтвердить: /approve ' + server + ' ' + c + '\nНе одобрять: /reject ' + server + ' ' + c)
-        elif name == 'ban':
-            # Never forward IP/HWID/UUID to Telegram.
-            text = 'Блокировка: ' + str(payload.get('player_name', '?')) + '\nПричина: ' + str(payload.get('reason', 'не указана'))
-        elif name == 'unban':
-            text = 'Снятие блокировки (подробности в Minecraft).'
-        if not text:
-            text = 'Событие MakaCore: ' + name
-        text = '[' + server + '] ' + text
-        with self.db:
-            self.db.execute('INSERT INTO events(id,name,chat,text,code,created,state,server,session,button) VALUES(?,?,?,?,?,?,?,?,?,?)', (eid,name,chat,text[:3500],code,time.time(),'queued',server,self.sessions[server],uuid.uuid4().hex if code else None))
-        self.wake.set()
-        return True
-
-    def record_ignored(self, eid, name, chat, server):
-        with self.db:
-            self.db.execute("INSERT OR IGNORE INTO events(id,name,chat,text,created,state,server) VALUES(?,?,?,?,?,?,?)", (eid,name,chat,'',time.time(),'ignored',server))
-        return True
-
-    async def worker(self):
-        while True:
-            await self.wake.wait()
-            self.wake.clear()
-            try:
-                await self.drain()
-            except sqlite3.Error:
-                log.error('SQLite unavailable; notification worker paused')
-                while True:
-                    await asyncio.sleep(30)
-                    try:
-                        with self.db:
-                            self.db.execute("UPDATE events SET state='uncertain',error='disk error during send' WHERE state='sending'")
-                        self.wake.set()
-                        break
-                    except sqlite3.Error:
-                        pass
-
-    async def drain(self):
-        while (row := self.db.execute("SELECT * FROM events WHERE state='queued' ORDER BY CASE WHEN code IS NOT NULL THEN 0 ELSE 1 END,created LIMIT 1").fetchone()):
-            ttl=60 if row['name']=='login_request' else 120
-            if row['code'] and time.time() - row['created'] > ttl:
-                with self.db:
-                    self.db.execute("UPDATE events SET state='expired',text='',code=NULL WHERE id=?", (row['id'],))
-                continue
-            with self.db:
-                self.db.execute("UPDATE events SET state='sending' WHERE id=?", (row['id'],))
-            keyboard=None
-            if row['code'] and row['button']:
-                keyboard=[[self.button('✅ Подтвердить','yes:'+row['button']),self.button('❌ Отклонить','no:'+row['button'])]]
-            state, result = await self.reply(row['chat'], row['text'], row['created']+ttl if row['code'] else None, keyboard)
-
-            with self.db:
-                self.db.execute("UPDATE events SET state=?,error=?,message_id=? WHERE id=? AND state='sending'", (state, '' if state=='delivered' else state, result.get('message_id') if isinstance(result,dict) else None,row['id']))
-
-    async def maintenance(self):
-        while True:
-            await asyncio.sleep(300)
-            try:
-                with self.db:
-                    now = time.time()
-                    self.db.execute("UPDATE events SET code=NULL,text='' WHERE code IS NOT NULL AND created<? AND state NOT IN ('queued','sending')", (now-120,))
-                    self.db.execute("DELETE FROM events WHERE id IN (SELECT id FROM events WHERE state NOT IN ('queued','sending') AND created<? LIMIT 1000)", (now-7*86400,))
-                    self.db.execute("DELETE FROM events WHERE id IN (SELECT id FROM events WHERE state NOT IN ('queued','sending') ORDER BY created LIMIT max(0,(SELECT count(*) FROM events)-?))", (MAX_HISTORY,))
-                    self.db.execute('DELETE FROM updates WHERE created<?', (now-2*86400,))
-                    self.db.execute('DELETE FROM commands WHERE created<?', (now-7*86400,))
-            except sqlite3.Error:
-                log.error('SQLite maintenance failed; will retry at next interval')
-
-    async def socket(self, ws):
-        server = ws.query_params.get('server')
-        if server not in self.locks or not same(ws.headers.get('authorization'), 'Bearer '+self.cfg['API_SECRET']):
-            await ws.close(code=1008)
-            return
-        await ws.accept()
-        try:
-            hello = await asyncio.wait_for(ws.receive_json(), 10)
-            if not isinstance(hello,dict) or hello.get('type') != 'hello' or hello.get('protocol') != 2 or hello.get('role') != server or not same(hello.get('token'),self.cfg['API_SECRET']):
-                await ws.close(code=1008)
-                return
-            async with self.locks[server]:
-                old = self.sockets.get(server)
-                self.sockets[server] = ws
-                self.sessions[server] = uuid.uuid4().hex
-                if old is not None:
-                    with suppress(Exception):
-                        await asyncio.wait_for(old.close(code=1000), 2)
-                await asyncio.wait_for(ws.send_json({'type':'ready'}), 5)
-                self.mode_confirmed.pop(server,None)
-                if self.desired_mode is not None:
-                    task=asyncio.create_task(self.mode_sync(server));self.sync_tasks.add(task);task.add_done_callback(self.sync_tasks.discard)
-            while True:
-                m = await asyncio.wait_for(ws.receive_json(), 150)
-                if not isinstance(m,dict):
-                    continue
-                async with self.locks[server]:
-                    if self.sockets.get(server) is not ws:
-                        break
-                    kind = m.get('type')
-                    if kind == 'heartbeat':
-                        await asyncio.wait_for(ws.send_json({'type':'heartbeat'}), 5)
-                    elif kind == 'event' and self.accept_event(server, m):
-                        await asyncio.wait_for(ws.send_json({'type':'event_ack','id':m['id']}), 5)
-                    elif kind == 'result' and isinstance(m.get('id'), str):
-                        entry = self.pending.get(m['id'])
-                        if entry and entry[0] is ws and not entry[1].done():
-                            entry[1].set_result(m.get('ok') is True)
-        except sqlite3.Error:
-            log.error('SQLite error; event not acknowledged')
-        except (WebSocketDisconnect, asyncio.TimeoutError, ValueError, RuntimeError):
-            pass
-        finally:
-            async with self.locks[server]:
-                if self.sockets.get(server) is ws:
-                    self.sockets.pop(server, None)
-                    self.sessions.pop(server, None)
-                    self.mode_confirmed.pop(server,None)
-            with suppress(Exception):
-                await ws.close()
-
-    async def command(self, chat, command, event_id=None, server=None):
-        # Restricted command channel: no arbitrary console dispatch.
-        action=command.split()[0] if command.split() else ''
-        control=bool(re.fullmatch(r'makasecurity-(?:mode|check) (?:standard|allow|sleep)',command))
-        admin_action=bool(re.fullmatch(r'(?:approve|reject) [0-9]{6}',command))
-        login_action=bool(re.fullmatch(r'(?:confirm2fa|deny2fa) [0-9]{6} [0-9]{1,19}',command))
-        linking=bool(re.fullmatch(r'linkcode [0-9]{6} [0-9]{1,19}',command))
-        player_request=command.split(' ',2)
-        game=len(player_request)==3 and player_request[0]=='makasecurity-player' and player_request[1]==str(chat) and game_command(player_request[2])
-        if not (control or admin_action or login_action or linking or game):return 'Команда запрещена.'
-        if (control or admin_action or game) and chat!=self.cfg['ADMIN_ID']:return 'Команда запрещена.'
-        if (admin_action or login_action) and not event_id:return 'Требуется актуальный запрос.'
-        if login_action and (not self.cfg['ENABLE_PLAYER_2FA'] or command.split()[-1]!=str(chat)):return 'Подтверждение входа отключено или принадлежит другому чату.'
-        if linking and (not self.cfg['ENABLE_PLAYER_LINKING'] or chat not in self.cfg['LINK_IDS'] or command.split()[-1]!=str(chat)):return 'Привязка запрещена.'
-        if server not in self.locks:return 'Неизвестный сервер.'
-        if game and server=='auth':return 'Игровые команды на сервере капчи запрещены.'
-        if self.desired_mode=='sleep' and not control:return 'Безопасный сон: команда запрещена.'
-        cid = uuid.uuid4().hex
-        async with self.locks[server]:
-            if self.desired_mode=='sleep' and not control:return 'Безопасный сон: команда запрещена.'
-            ws = self.sockets.get(server)
-            if ws is None:
-                return 'Minecraft не подключён. Команда не отправлена.'
-            if len(self.pending) >= 32:
-                return 'Слишком много ожидающих команд.'
-            with self.db:
-                if event_id:
-                    if self.db.execute('SELECT 1 FROM commands WHERE event_id=?', (event_id,)).fetchone():
-                        return 'Запрос уже обработан или отправлен.'
-                    name = 'confirm_request' if admin_action else 'login_request'
-                    if not self.db.execute("SELECT 1 FROM events WHERE id=? AND server=? AND session=? AND chat=? AND name=? AND code=? AND state='delivered' AND created>?", (event_id,server,self.sessions[server],chat,name,command.split()[1],time.time()-(60 if login_action else 120))).fetchone():
-                        return 'Запрос уже истёк, отклонён или относится к старому подключению.'
-                self.db.execute('INSERT INTO commands VALUES(?,?,?,?,?)', (cid,chat,event_id,time.time(),'sent'))
-            fut = asyncio.get_running_loop().create_future()
-            self.pending[cid] = (ws, fut)
-            try:
-                await asyncio.wait_for(ws.send_json({'type':'command','id':cid,'command':command}), 5)
-            except Exception:
-                self.pending.pop(cid,None)
-                with self.db:
-                    self.db.execute("UPDATE commands SET state='uncertain' WHERE id=?", (cid,))
-                return 'Результат неизвестен. Проверь Minecraft; автоматического повтора нет.'
-        try:
-            ok = await asyncio.wait_for(fut, 12)
-            state = 'handled' if ok else 'rejected'
-            return (OK if ok else 'Плагин отклонил команду.')
-        except asyncio.TimeoutError:
-            state = 'uncertain'
-            return 'Подтверждение не получено. Проверь Minecraft; автоматического повтора нет.'
-        finally:
-            self.pending.pop(cid,None)
-            with self.db:
-                self.db.execute('UPDATE commands SET state=? WHERE id=?', (locals().get('state','uncertain'),cid))
-
-    async def decide(self,chat,row,yes):
-        is_admin=row['name']=='confirm_request'
-        if is_admin and chat!=self.cfg['ADMIN_ID']:return
-        if not is_admin and (row['name']!='login_request' or not self.cfg['ENABLE_PLAYER_2FA']):return
-        command=('approve' if yes else 'reject') if is_admin else ('confirm2fa' if yes else 'deny2fa')
-        command+=' '+row['code']+('' if is_admin else ' '+str(chat))
-        result=await self.command(chat,command,row['id'],server=row['server'])
-        if not yes:
-            with self.db:self.db.execute('UPDATE events SET code=NULL WHERE id=?',(row['id'],))
-        await self.reply(chat,result if yes or result!=OK else 'Запрос отклонён.')
-
-    async def update(self, u):
-        uid=u.get('update_id')
-        if not isinstance(uid,int) or not 0<=uid<2**63:return
-        cb=u.get('callback_query');m=u.get('message')
-        if isinstance(cb,dict):
-            m=cb.get('message');sender=cb.get('from',{});data=cb.get('data')
-            if not isinstance(m,dict) or not isinstance(data,str) or len(data)>64:return
-        elif isinstance(m,dict):sender=m.get('from',{});data=None
-        else:return
-        if not isinstance(sender,dict) or not isinstance(m.get('chat'),dict):return
-        chat=m['chat'].get('id')
-        if m['chat'].get('type')!='private' or chat!=sender.get('id') or not isinstance(chat,int) or not 0<chat<2**63:return
-        if data is None and (not isinstance(m.get('date'),int) or abs(time.time()-m['date'])>180):return
-        admin=chat==self.cfg['ADMIN_ID']
-        if not admin and not (self.cfg['ENABLE_PLAYER_LINKING'] and chat in self.cfg['LINK_IDS']) and not (self.cfg['ENABLE_PLAYER_2FA'] and self.db.execute("SELECT 1 FROM events WHERE chat=? AND name='login_request' AND code IS NOT NULL AND created>? LIMIT 1",(chat,time.time()-60)).fetchone()):return
-        with self.db:
-            if not self.db.execute('INSERT OR IGNORE INTO updates VALUES(?,?)',(uid,time.time())).rowcount:return
-        if data is not None:
-            if not isinstance(cb.get('id'),str):return
-            try:
-                await self.http.post('https://api.telegram.org/bot'+self.cfg['BOT_TOKEN']+'/answerCallbackQuery',json={'callback_query_id':cb['id']},timeout=3)
-            except httpx.HTTPError:pass
-            if data.startswith(('yes:','no:')):
-                row=self.db.execute("SELECT * FROM events WHERE button=? AND chat=? AND code IS NOT NULL AND state='delivered' AND created>?",(data.split(':',1)[1],chat,time.time()-120)).fetchone()
-                if row is None:await self.reply(chat,'Запрос истёк или уже отклонён.');return
-                await self.decide(chat,row,data.startswith('yes:'));return
-            if not admin:return
-            if data=='menu:status':self.allow_ticket=None;await self.status(chat)
-            elif data=='menu:catalog':await self.catalog(chat)
-            elif data=='menu:2fa':await self.twofa_help(chat)
-            elif data=='menu:failed':await self.failed(chat)
-            elif data=='mode:askallow':
-                ticket=uuid.uuid4().hex;self.allow_ticket=(ticket,time.monotonic()+30)
-                await self.reply(chat,'Разрешить команды администраторов без Telegram-подтверждения на всех серверах? Права Minecraft сохраняются.',keyboard=[[self.button('Да, разрешить','allow:'+ticket),self.button('Отмена','menu:status')]])
-            elif data.startswith('allow:'):
-                ticket=self.allow_ticket;self.allow_ticket=None
-                if ticket and data[6:]==ticket[0] and time.monotonic()<ticket[1]:await self.set_mode(chat,'allow')
-                else:await self.reply(chat,'Подтверждение устарело. Открой меню снова.')
-            elif data in ('mode:standard','mode:sleep'):
-                self.allow_ticket=None;await self.set_mode(chat,data[5:])
-            return
-        text=m.get('text','')
-        if not isinstance(text,str) or not text.startswith('/'):return
-        parts=text.split();cmd=parts[0].split('@')[0].lower()
-        if cmd in ('/start','/help','/admin','/menu'):
-            if admin:await self.reply(chat,'MakaCore MultiServer 1.2.0 — управление сетью.\n/mc СЕРВЕР /команда — команда от связанного онлайн-администратора.\n/commands — все команды.',keyboard=self.menu())
-            else:await self.twofa_help(chat)
-        elif admin and cmd=='/status':await self.status(chat)
-        elif admin and cmd=='/failed':await self.failed(chat)
-        elif admin and cmd=='/commands':await self.catalog(chat)
-        elif cmd=='/2fa':await self.twofa_help(chat)
-        elif admin and cmd=='/mode':await self.reply(chat,'Выбери режим кнопками.',keyboard=self.menu())
-        elif admin and cmd=='/mc':
-            args=text.split(maxsplit=2)
-            if len(args)!=3 or args[1] not in self.locks or not game_command(args[2]):await self.reply(chat,'Использование: /mc survival /day. Список: /commands. Команды входа и привязки вводятся в игре.');return
-            result=await self.command(chat,'makasecurity-player '+str(chat)+' '+args[2],server=args[1])
-            if result==OK:result='Запрос передан плагину. В штатном режиме дождись кнопок подтверждения; в разрешающем проверь выполнение в Minecraft.'
-            await self.reply(chat,result)
-        elif cmd=='/link' and self.cfg['ENABLE_PLAYER_LINKING'] and chat in self.cfg['LINK_IDS'] and len(parts)==3 and parts[1] in self.locks and CODE.fullmatch(parts[2]):
-            if time.monotonic()-self.last_link<15:await self.reply(chat,'Повтори не раньше чем через 15 секунд.');return
-            self.last_link=time.monotonic()
-            await self.reply(chat,await self.command(chat,f'linkcode {parts[2]} {chat}',server=parts[1]))
-        elif cmd in ('/approve','/reject','/confirm','/deny') and len(parts) in (2,3) and CODE.fullmatch(parts[-1]):
-            is_admin=cmd in ('/approve','/reject')
-            if (is_admin and not admin) or (not is_admin and not self.cfg['ENABLE_PLAYER_2FA']):return
-            name='confirm_request' if is_admin else 'login_request';code=parts[-1];target=parts[1] if len(parts)==3 else None
-            rows=self.db.execute("SELECT * FROM events WHERE chat=? AND name=? AND code=? AND created>? AND state='delivered' AND (? IS NULL OR server=?) LIMIT 2",(chat,name,code,time.time()-(120 if is_admin else 60),target,target)).fetchall()
-            if len(rows)!=1:await self.reply(chat,'Нет однозначного актуального запроса для этого чата.');return
-            await self.decide(chat,rows[0],cmd in ('/approve','/confirm'))
-        else:await self.reply(chat,'Команда недоступна. /help')
-
-
-@asynccontextmanager
-async def lifespan(app):
-    cfg=settings()
-    async with httpx.AsyncClient(timeout=12, follow_redirects=False) as http:
-        bridge=Bridge(cfg,http)
-        app.state.bridge=bridge
-        state,_=await bridge.telegram('setWebhook',{'url':cfg['PUBLIC_URL']+'/telegram/webhook','secret_token':cfg['WEBHOOK_SECRET'],'allowed_updates':['message','callback_query'],'drop_pending_updates':False,'max_connections':4})
-        if state!='delivered':
-            bridge.db.close()
-            raise RuntimeError('Telegram webhook registration failed: '+state)
-        bridge.webhook_ready = True
-        bridge.wake.set()
-        tasks=[asyncio.create_task(bridge.worker()),asyncio.create_task(bridge.maintenance())]
-        try:
-            yield
-        finally:
-            tasks+=list(bridge.sync_tasks)
-            for t in tasks:t.cancel()
-            await asyncio.gather(*tasks,return_exceptions=True)
-            bridge.db.close()
-
-
-app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
-
-@app.get('/')
-@app.get('/health')
-async def health(request:Request):
-    b=request.app.state.bridge
-    return {'ok':True, 'webhook_registered':b.webhook_ready}
-
-@app.websocket('/api/v2/ws')
-async def websocket(ws:WebSocket):
-    await ws.app.state.bridge.socket(ws)
-
-@app.post('/telegram/webhook')
-async def webhook(request:Request):
-    b=request.app.state.bridge
-    if not same(request.headers.get('X-Telegram-Bot-Api-Secret-Token'),b.cfg['WEBHOOK_SECRET']):
-        raise HTTPException(403)
-    body=bytearray()
-    async for chunk in request.stream():
-        body.extend(chunk)
-        if len(body)>65536:raise HTTPException(413)
-    try:u=json.loads(body)
-    except ValueError:raise HTTPException(400)
-    if not isinstance(u,dict):raise HTTPException(400)
-    # Bound simultaneous webhook handlers; no unbounded task creation.
+class BaseBot:
+ def __init__(self,cfg,token,bridge):
+  self.cfg=cfg;self.token=token;self.bridge=bridge;self.admins={int(x) for x in cfg['admins']};self.db=DB(cfg['database']);self.db.init();self.s=sqlite3.connect(cfg['bot_state']);self.s.executescript('CREATE TABLE IF NOT EXISTS tickets(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, nick TEXT, body TEXT, closed INTEGER DEFAULT 0); CREATE TABLE IF NOT EXISTS messages(ticket INTEGER, actor INTEGER, body TEXT, ts INTEGER); CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY, server TEXT, nick TEXT, ts INTEGER);');self.s.execute("DELETE FROM events WHERE ts<?",(NOW()-7*86400000,));self.s.commit();self.sent={};self.last={};self.last_alert={};self.clients={};self.confirm={};self.wait_ticket=set();self.link_attempts={};self.admin_requests={};self.command_pending={};self.event_seen={};self.control_lock=asyncio.Lock();self.started=time.monotonic()
+ async def send(self,uid,text,buttons=None):
+  data={'chat_id':uid,'text':text[:4000]}
+  if buttons:data['reply_markup']={'inline_keyboard':[[{'text':t,'callback_data':v} for t,v in row] for row in buttons]}
+  return await self.api('sendMessage',**data)
+ async def menu(self,uid):
+  rows=await asyncio.to_thread(self.db.profile,uid)
+  if len(rows)>1:
+   return await self.send(uid,'Найдено несколько старых привязок. Обратись в поддержку для переноса.',[[('💬 Поддержка','mytickets')]])
+  if rows:
+   _,nick,bal,nug,coin,locked=rows[0]; text=f'◆ MAKA CRAFT ◆\nНик: {nick}\nБаланс: {bal:g}\nСамородки: {nug}\nМонеты: {coin}\nАккаунт: '+('🔒 заблокирован' if locked else '🟢 активен');buttons=[[('🔄 Обновить','menu')],[('🔐 Заблокировать','lock'),('🔓 Разблокировать','unlock')],[('🔑 Сменить пароль','reset')],[('💬 Поддержка','mytickets')]]
+  else:text='◆ MAKA CRAFT ◆\nДля регистрации пройди капчу и введи игровой пароль на сервере. Затем пришли сюда /link КОД с экрана. Пароль не отправляй.';buttons=[[('💬 Поддержка','mytickets')]]
+  if uid in self.admins:buttons.append([('🛠 Админ-панель','admin')])
+  await self.send(uid,text,buttons)
+ async def servers(self,uid):
+  rows=[];lines=['📡 Игровые серверы (WebSocket)']
+  for s in SERVERS:
+   connected=s in self.clients and time.monotonic()-self.last.get(s,0)<60;lines.append(f'{s}: '+('🟢 мост онлайн' if connected else '🔴 мост недоступен'))
+   rows.append([(f'▶ {s}',f'power:start:{s}'),('↻',f'power:restart:{s}'),('■',f'power:stop:{s}')])
+  rows.append([('◀ Назад','admin')]);await self.send(uid,'\n'.join(lines),rows)
+ def allowed_units(self):
+  units=self.cfg.get('systemd_units',{})
+  if set(units)!=set(SERVERS) or any(not re.fullmatch(r'[A-Za-z0-9_.@-]+\.service',u) or u.startswith('-') for u in units.values()) or len(set(units.values()))!=3:raise ValueError('Укажи три разные systemd-службы в конфиге')
+  return units
+ async def power(self,uid,action,target):
+  if uid not in self.admins or action not in ('start','stop','restart') or target not in (*SERVERS,'all'):return
+  if self.control_lock.locked():await self.send(uid,'Другая операция уже выполняется.');return
+  async with self.control_lock:
+   units=self.allowed_units();path=Path(self.cfg['maintenance_dir']);path.mkdir(parents=True,exist_ok=True);targets=list(SERVERS) if target=='all' else [target];results=[]
+   if target=='all' and action!='start':(path/'all.off').touch()
+   if target=='all' and action=='start':(path/'all.off').touch()
+   for s in targets:
+    mark=path/(s+'.off');mark.touch()
     try:
-        await b.update(u)
-    except sqlite3.Error:
-        log.error('SQLite unavailable while processing Telegram update')
-        raise HTTPException(503)
-    return {'ok':True}
+     p=await asyncio.create_subprocess_exec('/usr/bin/systemctl',action,units[s],stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
+     try:rc=await asyncio.wait_for(p.wait(),90)
+     except asyncio.TimeoutError:p.kill();await p.wait();rc=-1
+     if rc==0 and action!='stop':
+      check=await asyncio.create_subprocess_exec('/usr/bin/systemctl','is-active','--quiet',units[s]);rc=await check.wait()
+     if rc==0 and action!='stop':mark.unlink(missing_ok=True)
+     results.append(f'{s}: '+('успешно' if rc==0 else f'ошибка ({rc}), вход закрыт'))
+    except OSError:results.append(f'{s}: ошибка запуска, вход закрыт')
+   # Individual flags preserve the state after partial/all failure.
+   if target=='all':(path/'all.off').unlink(missing_ok=True)
+   await self.send(uid,'Результат '+action+':\n'+'\n'.join(results))
+ async def safe_power(self,uid,action,target):
+  try:await self.power(uid,action,target)
+  except Exception as e:await self.send(uid,'Операция не завершена: '+type(e).__name__+'. Проверь состояние служб вручную.')
+ async def callback(self,uid,data):
+  if data.startswith('cancel:'):
+   tok=data[7:];row=self.confirm.get(tok)
+   if row and row[0]==uid:self.confirm.pop(tok,None)
+   return await self.menu(uid)
+  if data.startswith(('cmdyes:','cmdno:')):
+   if uid not in self.admins:return
+   decision,tok=data.split(':',1);row=self.admin_requests.pop(tok,None)
+   if not row or row[3]<=NOW() or self.clients.get(row[0]) is not row[4]:return await self.send(uid,'Запрос истёк или сервер переподключился.')
+   sid,epoch,code,expires,ws=row;rid=str(uuid.uuid4());self.command_pending[rid]=(uid,sid,time.monotonic()+120,ws)
+   await ws.send_json({'type':'command','id':rid,'command':epoch+'|'+('approve' if decision=='cmdyes' else 'reject')+' '+code})
+   return await self.send(uid,'Решение отправлено серверу.')
+  if data=='menu':return await self.menu(uid)
+  if data.startswith(('yes:','no:')):
+   yes,nonce=data.split(':',1);ok=CODE.fullmatch(nonce) and await asyncio.to_thread(self.db.decide,uid,nonce,yes=='yes');return await self.send(uid,('✅ Вход разрешён' if yes=='yes' else '⛔ Вход отклонён') if ok else 'Запрос истёк, уже обработан или принадлежит другому аккаунту.')
+  if data=='ticket':self.wait_ticket.add(uid);return await self.send(uid,'Опиши проблему одним сообщением. Не присылай пароли, токены или другие секреты. /cancel — отмена.')
+  if data in ('lock','unlock','reset'):
+   if len(await asyncio.to_thread(self.db.profile,uid))!=1:return await self.send(uid,'Нужна ровно одна привязка. Обратись в поддержку.')
+   tok=secrets.token_hex(8);self.confirm[tok]=(uid,time.monotonic()+60,data,None);return await self.send(uid,'Подтвердить: '+{'lock':'блокировка аккаунта','unlock':'разблокировка аккаунта','reset':'сброс пароля'}[data]+'?',[[('Подтвердить','ok:'+tok),('Отмена','cancel:'+tok)]])
+  if data.startswith('ok:'):
+   tok=data[3:];row=self.confirm.get(tok)
+   if not row or row[0]!=uid or row[1]<time.monotonic():return await self.send(uid,'Подтверждение истекло.')
+   self.confirm.pop(tok,None);_,_,act,target=row
+   if act=='reset':
+    code=await asyncio.to_thread(self.db.reset,uid);return await self.send(uid,('На сервере после капчи введи /login '+code+' НОВЫЙ_ПАРОЛЬ\nКод действует 5 минут, один раз. Пароль в Telegram не отправляй.') if code else 'Сначала разблокируй аккаунт.')
+   if act in ('lock','unlock'):
+    await asyncio.to_thread(self.db.lock,uid,act=='lock');return await self.menu(uid)
+   if uid in self.admins:
+    self.spawn(self.safe_power(uid,act,target));return await self.send(uid,'Операция запрошена. Результат придёт отдельным сообщением.')
+   return
+  if uid not in self.admins:return
+  if data=='admin':return await self.admin(uid)
+  if data=='servers':return await self.servers(uid)
+  if data=='bans':return await self.send(uid,'🚫 Активные баны:\n'+('\n'.join(f'{n}: {r}' for n,r in await asyncio.to_thread(self.db.bans)) or 'Нет'))
+  if data=='danger':
+   rows=self.s.execute('SELECT nick,COUNT(*) FROM events WHERE ts>? GROUP BY nick HAVING COUNT(*)>=2 ORDER BY COUNT(*) DESC LIMIT 20',(NOW()-86400000,)).fetchall();return await self.send(uid,'⚠ Повторные пакетные кики за 24 часа (не доказательство атаки):\n'+('\n'.join(f'{n}: {c}' for n,c in rows) or 'Нет'))
+  if data=='tickets':
+   rows=self.s.execute('SELECT id,nick,body FROM tickets WHERE closed=0 ORDER BY id DESC LIMIT 15').fetchall();return await self.send(uid,'📨 Открытые тикеты:\n'+('\n'.join(f'#{i} {n}: {b[:160]}' for i,n,b in rows) or 'Нет')+'\n/reply ID ответ · /close ID')
+  if data.startswith('power:'):
+   _,act,target=data.split(':');
+   if act not in ('start','stop','restart') or target not in (*SERVERS,'all'):return
+   try:self.allowed_units()
+   except ValueError as e:return await self.send(uid,str(e))
+   tok=secrets.token_hex(8);self.confirm[tok]=(uid,time.monotonic()+60,act,target);return await self.send(uid,f'Подтвердить {act}: {target}? Velocity останется онлайн.',[[('⚠ Подтвердить','ok:'+tok),('Отмена','cancel:'+tok)]])
+ async def message(self,uid,text):
+  text=text.strip()
+  if text.startswith('/link '):
+   now=time.monotonic();attempts=[t for t in self.link_attempts.get(uid,[]) if now-t<60];self.link_attempts[uid]=attempts[:5]+[now] if len(attempts)<5 else attempts[:5]
+   if len(attempts)>=5:return await self.send(uid,'Слишком много попыток. Попробуй позже.')
+   ok=await asyncio.to_thread(self.db.link,uid,text.split(maxsplit=1)[1]);await self.send(uid,'✅ Аккаунт привязан, вход подтверждён.' if ok else 'Код истёк, неверен или аккаунт уже привязан.');return await self.menu(uid)
+  if text=='/cancel':self.wait_ticket.discard(uid);return await self.send(uid,'Отменено.')
+  if uid in self.admins and text.startswith(('/reply ','/close ')):
+   parts=text.split(maxsplit=2)
+   if len(parts)<2 or not parts[1].isdigit():return await self.send(uid,'Укажи номер тикета.')
+   i=int(parts[1]);row=self.s.execute('SELECT uid FROM tickets WHERE id=? AND closed=0',(i,)).fetchone()
+   if not row:return await self.send(uid,'Открытый тикет не найден.')
+   if parts[0]=='/close':self.s.execute('UPDATE tickets SET closed=1 WHERE id=?',(i,));self.s.commit();return await self.send(row[0],f'Тикет #{i} закрыт поддержкой.')
+   if len(parts)<3:return await self.send(uid,'Укажи ответ.')
+   await self.send(row[0],f'Поддержка · тикет #{i}:\n{parts[2]}');self.s.execute('INSERT INTO messages VALUES (?,?,?,?)',(i,uid,parts[2],NOW()));self.s.commit();return await self.send(uid,'Ответ доставлен.')
+  if text in ('/start','/menu'):self.wait_ticket.discard(uid);return await self.menu(uid)
+  if uid in self.wait_ticket:
+   self.wait_ticket.discard(uid);rows=await asyncio.to_thread(self.db.profile,uid);nick=rows[0][1] if rows else 'без привязки';recent=self.s.execute('SELECT COUNT(*) FROM tickets WHERE uid=? AND closed=0',(uid,)).fetchone()[0]
+   if recent>=3:return await self.send(uid,'У тебя уже три открытых обращения.')
+   c=self.s.execute('INSERT INTO tickets(uid,nick,body) VALUES (?,?,?)',(uid,nick,text[:2500]));i=c.lastrowid;self.s.commit();await self.send(uid,f'✅ Тикет #{i} создан.');return await self.admins_send(f'📨 Тикет #{i} · {nick}\n{text[:2500]}\n/reply {i} ответ')
+  await self.menu(uid)
+ async def monitor(self):
+  while True:
+   try:
+    now=NOW();self.admin_requests={k:v for k,v in self.admin_requests.items() if v[3]>now};self.event_seen={k:v for k,v in self.event_seen.items() if v>now};self.sent={k:v for k,v in self.sent.items() if v>now};self.confirm={k:v for k,v in self.confirm.items() if v[1]>time.monotonic()}
+    for nonce,uid,nick,expires in await asyncio.to_thread(self.db.pending):
+     if nonce in self.sent or expires<=NOW() or len(self.jobs)>=100:continue
+     self.sent[nonce]=expires;self.spawn(self.notify_2fa(nonce,uid,nick,expires))
+    t=time.monotonic()
+    for s in SERVERS:
+     # Only alert after previously observed healthy connection; silence is not proof of DDoS.
+     if s in self.last and t-self.last[s]>65 and t-self.last_alert.get('offline:'+s,float('-inf'))>300:
+      if not (Path(self.cfg['maintenance_dir'])/(s+'.off')).exists() and not (Path(self.cfg['maintenance_dir'])/'all.off').exists():
+       self.last_alert['offline:'+s]=t;self.spawn(self.admins_send(f'⚠ {s}: потеря связи с мостом. Проверь нагрузку и хостинг. Если нужно — останови сервер.',[[('Проверить / выключить','power:stop:'+s),('Серверы','servers')]]))
+   except Exception as e:print('Monitor:',type(e).__name__)
+   await asyncio.sleep(.8)
 
-if __name__=='__main__':
-    logging.getLogger('httpx').setLevel(logging.WARNING)
-    logging.getLogger('httpcore').setLevel(logging.WARNING)
-    uvicorn.run(app,host=os.getenv('HOST','0.0.0.0'),port=int(os.getenv('PORT','8000')),workers=1,access_log=False,ws_max_size=65536,ws_ping_interval=None,limit_concurrency=64)
+class Bot(BaseBot):
+ """Merged bot. Only authenticated Minecraft bridges may create game events."""
+ def __init__(self,cfg,token,bridge):
+  Path(cfg['bot_state']).parent.mkdir(parents=True,exist_ok=True)
+  super().__init__(cfg,token,bridge)
+  self.epochs={};self.mode_status={};self.update_lock=asyncio.Lock();self.user_locks=[asyncio.Lock() for _ in range(256)];self.command_lock=asyncio.Lock();self.jobs=set();self.delivery_wake=asyncio.Event();self.polling=cfg.get('telegram_mode','polling')=='polling';self.webhook_ready=False
+  self.s.executescript('''
+   CREATE TABLE IF NOT EXISTS notices(server TEXT,eid TEXT,uid INTEGER,body TEXT,ts INTEGER,state TEXT,error TEXT DEFAULT '',PRIMARY KEY(server,eid,uid));
+   CREATE TABLE IF NOT EXISTS seen_updates(id INTEGER PRIMARY KEY,ts INTEGER);
+   CREATE TABLE IF NOT EXISTS audit(id TEXT PRIMARY KEY,uid INTEGER,server TEXT,kind TEXT,ts INTEGER,state TEXT);
+   UPDATE notices SET state='uncertain',error='restart during send' WHERE state='sending';
+   UPDATE audit SET state='uncertain' WHERE state='sent';
+  ''');self.s.commit();self.delivery_wake.set()
+  self.ticket_reply={};self.ticket_view={}
+ def spawn(self,coro):
+  task=asyncio.create_task(coro);self.jobs.add(task)
+  def done(t):
+   self.jobs.discard(t)
+   if not t.cancelled() and t.exception():print('Background operation:',type(t.exception()).__name__)
+  task.add_done_callback(done);return task
+ async def api(self,method,**payload):
+  # No logging of URLs (the token is in the path).
+  async with self.http.post('https://api.telegram.org/bot'+self.token+'/'+method,json=payload) as r:
+   x=await r.json()
+   if not isinstance(x,dict) or x.get('ok') is not True:raise RuntimeError('Telegram API '+str(x.get('error_code') if isinstance(x,dict) else r.status))
+   return x['result']
+ async def send(self,uid,text,buttons=None):
+  return await super().send(uid,text,buttons)
+ async def admins_send(self,text,buttons=None):
+  await asyncio.gather(*(self._safe_send(uid,text,buttons) for uid in self.admins))
+ async def _safe_send(self,uid,text,buttons=None):
+  try:return await self.send(uid,text,buttons)
+  except Exception as e:print('Notification failed:',type(e).__name__);return None
+ async def admin(self,uid):
+  if uid not in self.admins:return
+  await self.send(uid,'🛡 MAKA CRAFT • Управление сетью',[[('🚫 Забаненные','bans'),('⚠ Пакетные нарушения','danger')],[('📨 Тикеты','tickets'),('📡 Серверы','servers')],[('↻ Перезапустить все','power:restart:all'),('■ Выключить все','power:stop:all')],[('▶ Запустить все','power:start:all')],[('📚 Команды','catalog'),('🔐 Режимы','modes')],[('⚠ Журнал ошибок','failed'),('◀ Меню','menu')]])
+ async def menu(self,uid):
+  await super().menu(uid)
+ async def catalog(self,uid):
+  if uid not in self.admins:return
+  msg='📚 Справочник Minecraft\n/mc СЕРВЕР /команда — от привязанного онлайн-администратора. Команды авторизации только в игре.\n'
+  for name,info in CATALOG.items():
+   line=info.get('usage','/'+name)+' — '+info.get('description','')+'\n'
+   if len(msg)+len(line)>3500:await self.send(uid,msg);msg=''
+   msg+=line
+  if msg:await self.send(uid,msg)
+ async def modes(self,uid):
+  if uid not in self.admins:return
+  await self.send(uid,'🔐 Режимы игровых серверов\n'+ '\n'.join(s+': '+self.mode_status.get(s,'не подтверждён') for s in SERVERS[1:])+'\nКапча и обязательная Telegram 2FA не отключаются. Режим «сон» запрещает игровые команды.',[[('🔐 Штатный','mode:standard')],[('✅ Разрешить команды','mode:allow')],[('🌙 Безопасный сон','mode:sleep')],[('◀ Назад','admin')]])
+ async def failed(self,uid):
+  if uid not in self.admins:return
+  rows=self.s.execute("SELECT server,state,error FROM notices WHERE state IN ('failed','uncertain') ORDER BY ts DESC LIMIT 10").fetchall()
+  commands=self.s.execute("SELECT server,kind,state FROM audit WHERE state IN ('rejected','uncertain') ORDER BY ts DESC LIMIT 10").fetchall()
+  await self.send(uid,'⚠ Журнал ошибок\n'+('\n'.join(f'{a}: {b} ({c})' for a,b,c in rows+commands) or 'Ошибок нет.'))
+ async def remote(self,uid,sid,cmd,kind):
+  # No console passthrough; only catalogue player commands and three known modes.
+  if uid not in self.admins or sid not in SERVERS[1:]:return False
+  if kind=='mode':
+   if not re.fullmatch(r'makasecurity-mode (standard|allow|sleep)',cmd):return False
+  elif kind=='game':
+   pre='makasecurity-player '+str(uid)+' '
+   if not cmd.startswith(pre) or not game_command(cmd[len(pre):]):return False
+  else:return False
+  ws=self.clients.get(sid);ep=self.epochs.get(sid)
+  if not ws or ep is None:
+   await self.send(uid,f'{sid}: нет актуального номера сессии. Подключи совместимый JAR или дождись нового запроса подтверждения.');return False
+  async with self.command_lock:
+   if self.clients.get(sid) is not ws or self.epochs.get(sid)!=ep or len(self.command_pending)>=32:return False
+   rid=uuid.uuid4().hex;fut=asyncio.get_running_loop().create_future();self.command_pending[rid]=(uid,sid,time.monotonic()+15,ws,fut)
+   self.s.execute('INSERT INTO audit VALUES(?,?,?,?,?,?)',(rid,uid,sid,kind,NOW(),'sent'));self.s.commit()
+   try:await asyncio.wait_for(ws.send_json({'type':'command','id':rid,'command':ep+'|'+cmd}),5)
+   except Exception:
+    self.command_pending.pop(rid,None);self.s.execute("UPDATE audit SET state='uncertain' WHERE id=?",(rid,));self.s.commit();return False
+  state='uncertain'
+  try:
+   ok=await asyncio.wait_for(fut,12);state='handled' if ok else 'rejected';return ok
+  except asyncio.TimeoutError:return False
+  finally:
+   self.command_pending.pop(rid,None);self.s.execute('UPDATE audit SET state=? WHERE id=?',(state,rid));self.s.commit()
+ async def set_mode(self,uid,mode):
+  if uid not in self.admins or mode not in MODES:return
+  # Invalidate outstanding buttons; server clears its pending requests on successful mode change.
+  self.admin_requests={k:v for k,v in self.admin_requests.items() if v[0] not in SERVERS[1:]}
+  results=await asyncio.gather(*(self.remote(uid,s,'makasecurity-mode '+mode,'mode') for s in SERVERS[1:]),return_exceptions=True)
+  for s,result in zip(SERVERS[1:],results):self.mode_status[s]=MODES[mode] if result is True else 'не подтверждён'
+  await self.modes(uid)
+ async def decide_admin(self,uid,tok,yes):
+  if uid not in self.admins:return
+  row=self.admin_requests.pop(tok,None)
+  if not row or row[3]<=NOW() or self.clients.get(row[0]) is not row[4]:return await self.send(uid,'Запрос истёк или сервер переподключился.')
+  sid,epoch,code,expires,ws=row;rid=uuid.uuid4().hex
+  self.command_pending[rid]=(uid,sid,time.monotonic()+15,ws,None)
+  self.s.execute('INSERT INTO audit VALUES(?,?,?,?,?,?)',(rid,uid,sid,'approval',NOW(),'sent'));self.s.commit()
+  try:await asyncio.wait_for(ws.send_json({'type':'command','id':rid,'command':epoch+'|'+('approve' if yes else 'reject')+' '+code}),5)
+  except Exception:
+   self.command_pending.pop(rid,None);self.s.execute("UPDATE audit SET state='uncertain' WHERE id=?",(rid,));self.s.commit();return await self.send(uid,'Результат неизвестен. Проверь Minecraft.')
+  await self.send(uid,'Решение отправлено серверу.')
+ async def my_tickets(self,uid):
+  rows=self.s.execute('SELECT id,nick,closed FROM tickets WHERE uid=? ORDER BY id DESC LIMIT 10',(uid,)).fetchall()
+  buttons=[[(f'#{i} · '+('закрыт' if closed else 'открыт'),f'ticketview:{i}')] for i,nick,closed in rows];buttons+=[[('➕ Новое обращение','ticket')],[('◀ Меню','menu')]]
+  await self.send(uid,'💬 Поддержка · Мои обращения',buttons)
+ async def show_ticket(self,uid,i):
+  row=self.s.execute('SELECT uid,nick,body,closed FROM tickets WHERE id=?',(i,)).fetchone()
+  if not row or (uid!=row[0] and uid not in self.admins):return await self.send(uid,'Обращение не найдено.')
+  msgs=self.s.execute('SELECT actor,body FROM messages WHERE ticket=? ORDER BY rowid DESC LIMIT 8',(i,)).fetchall()
+  text=f'Тикет #{i} · {row[1]} · '+('закрыт' if row[3] else 'открыт')+'\n'+row[2][:1000]+'\n'+'\n'.join(('Игрок: ' if a==row[0] else 'Поддержка: ')+b[:300] for a,b in reversed(msgs))
+  buttons=[] if row[3] else [[('💬 Ответить',f'ticketreply:{i}')]]
+  if uid in self.admins and not row[3]:buttons.append([('✅ Закрыть',f'ticketclose:{i}')])
+  buttons.append([('◀ Назад','tickets' if uid in self.admins else 'mytickets')]);await self.send(uid,text,buttons)
+ async def callback(self,uid,data):
+  if not isinstance(data,str) or len(data)>64:return
+  if data=='catalog':return await self.catalog(uid)
+  if data=='modes':return await self.modes(uid)
+  if data=='failed':return await self.failed(uid)
+  if data=='mytickets':return await self.my_tickets(uid)
+  if data.startswith('mode:'):
+   if uid not in self.admins:return
+   mode=data[5:]
+   if mode not in MODES:return
+   tok=secrets.token_hex(8);self.confirm[tok]=(uid,time.monotonic()+30,'mode',mode)
+   return await self.send(uid,'Подтвердить: '+MODES[mode]+'? Применяется только к лобби и выживанию.',[[('Подтвердить','ok:'+tok),('Отмена','cancel:'+tok)]])
+  if data.startswith('ok:'):
+   row=self.confirm.get(data[3:])
+   if row and row[2]=='mode':
+    if row[0]!=uid or uid not in self.admins or row[1]<time.monotonic():return await self.send(uid,'Подтверждение истекло.')
+    self.confirm.pop(data[3:],None);return await self.set_mode(uid,row[3])
+  if data.startswith(('cmdyes:','cmdno:')):return await self.decide_admin(uid,data.split(':',1)[1],data.startswith('cmdyes:'))
+  if data=='tickets' and uid in self.admins:
+   rows=self.s.execute('SELECT id,nick FROM tickets WHERE closed=0 ORDER BY id DESC LIMIT 20').fetchall()
+   return await self.send(uid,'📨 Открытые тикеты: '+str(len(rows)),[[(f'#{i} · {n}',f'ticketview:{i}')] for i,n in rows]+[[('◀ Назад','admin')]])
+  if data.startswith(('ticketview:','ticketreply:','ticketclose:')):
+   act,raw=data.split(':',1)
+   if not raw.isdigit() or len(raw)>18:return
+   i=int(raw);row=self.s.execute('SELECT uid,closed FROM tickets WHERE id=?',(i,)).fetchone()
+   if not row or (row[0]!=uid and uid not in self.admins):return await self.send(uid,'Обращение не найдено.')
+   if act=='ticketview':return await self.show_ticket(uid,i)
+   if row[1]:return await self.send(uid,'Тикет закрыт.')
+   if act=='ticketclose':
+    if uid not in self.admins:return
+    self.s.execute('UPDATE tickets SET closed=1 WHERE id=?',(i,));self.s.commit();await self._safe_send(row[0],f'Тикет #{i} закрыт поддержкой.');return await self.send(uid,'Тикет закрыт.')
+   self.wait_ticket.discard(uid);self.ticket_reply[uid]=i;return await self.send(uid,f'Напиши ответ в тикет #{i}. Не присылай секреты. /cancel — отмена.')
+  if data=='ticket':self.ticket_reply.pop(uid,None)
+  return await super().callback(uid,data)
+ async def message(self,uid,text):
+  text=text.strip()
+  if not text:return
+  parts=text.split(maxsplit=2);cmd=parts[0].split('@')[0].lower()
+  if cmd in ('/start','/menu','/help','/cancel'):self.ticket_reply.pop(uid,None)
+  if cmd in ('/start','/menu','/help'):
+   self.wait_ticket.discard(uid);return await self.menu(uid)
+  if cmd=='/2fa':return await self.send(uid,'Капча → пароль → подтверждение в Telegram за 30 секунд. Для первой привязки /link КОД (32 символа с экрана Minecraft). Пароль сюда не отправляй.')
+  if cmd=='/tickets':return await (self.callback(uid,'tickets') if uid in self.admins else self.my_tickets(uid))
+  if cmd=='/admin':return await self.admin(uid)
+  if cmd=='/commands':return await self.catalog(uid)
+  if cmd=='/status' and uid in self.admins:return await self.servers(uid)
+  if cmd=='/failed':return await self.failed(uid)
+  if cmd=='/mode':return await self.modes(uid)
+  if cmd=='/mc':
+   if uid not in self.admins:return
+   if len(parts)!=3 or not game_command(parts[2]):return await self.send(uid,'Использование: /mc survival /day · /commands. Команды входа только в игре.')
+   sid=ALIASES.get(parts[1],parts[1]);ok=await self.remote(uid,sid,'makasecurity-player '+str(uid)+' '+parts[2],'game')
+   return await self.send(uid,'Запрос обработан плагином. Если нужен допуск — дождись подтверждения; проверь результат в Minecraft.' if ok else 'Не подтверждено сервером. Не повторяй вслепую.')
+  if cmd in ('/approve','/reject'):
+   if uid not in self.admins:return
+   words=text.split();code=words[-1];target=ALIASES.get(words[1],words[1]) if len(words)==3 else None
+   matches=[k for k,v in self.admin_requests.items() if v[2]==code and v[3]>NOW() and (target is None or v[0]==target)] if len(words) in (2,3) and re.fullmatch(r'\d{6}',code) else []
+   if len(matches)!=1:return await self.send(uid,'Нет однозначного актуального запроса.')
+   return await self.decide_admin(uid,matches[0],cmd=='/approve')
+  if cmd in ('/confirm','/deny'):
+   return await self.send(uid,'Для входа используй кнопки актуального запроса Telegram 2FA.')
+  if uid in self.ticket_reply and not text.startswith('/'):
+   i=self.ticket_reply.pop(uid);row=self.s.execute('SELECT uid,closed FROM tickets WHERE id=?',(i,)).fetchone()
+   if not row or row[1] or (row[0]!=uid and uid not in self.admins):return await self.send(uid,'Тикет недоступен.')
+   self.s.execute('INSERT INTO messages VALUES (?,?,?,?)',(i,uid,text[:2500],NOW()));self.s.commit()
+   if uid==row[0]:await self.admins_send(f'📨 Ответ игрока · #{i}\n{text[:2500]}',[[('Открыть',f'ticketview:{i}')]])
+   else:await self._safe_send(row[0],f'Поддержка · #{i}\n{text[:2500]}',[[('Открыть',f'ticketview:{i}')]])
+   return await self.send(uid,'Ответ сохранён.')
+  if text.startswith('/') and cmd not in ('/link','/cancel','/reply','/close'):return await self.send(uid,'Команда недоступна. /menu')
+  if cmd in ('/reply','/close') and uid not in self.admins:return
+  if cmd=='/link' and len(text.split())!=2:return await self.send(uid,'Используй /link КОД с экрана Minecraft. Старый 6-значный код не подходит.')
+  if '@' in parts[0]:text=cmd+text[len(parts[0]):]
+  return await super().message(uid,text)
+ def queue_notice(self,sid,eid,uid,text):
+  if self.s.execute("SELECT COUNT(*) FROM notices WHERE state='queued'").fetchone()[0]>=2000:return False
+  self.s.execute('INSERT OR IGNORE INTO notices(server,eid,uid,body,ts,state) VALUES(?,?,?,?,?,?)',(sid,eid,uid,text[:3500],NOW(),'queued'));self.s.commit();self.delivery_wake.set();return True
+ async def notify_2fa(self,nonce,uid,nick,expires):
+  if expires<=NOW():return
+  try:await asyncio.wait_for(self.send(int(uid),f'🔐 Вход в {nick}\nПодтверди, только если входишь сам. Осталось {max(1,(expires-NOW())//1000)} сек.',[[('✅ Это я','yes:'+nonce),('⛔ Не я','no:'+nonce)]]),min(8,max(.1,(expires-NOW())/1000)))
+  except Exception as e:print('2FA delivery:',type(e).__name__)
+ async def deliveries(self):
+  while True:
+   await self.delivery_wake.wait();self.delivery_wake.clear()
+   while row:=self.s.execute("SELECT server,eid,uid,body FROM notices WHERE state='queued' ORDER BY ts LIMIT 1").fetchone():
+    sid,eid,uid,body=row;self.s.execute("UPDATE notices SET state='sending' WHERE server=? AND eid=? AND uid=?",row[:3]);self.s.commit()
+    state='delivered';err=''
+    try:await self.send(uid,body)
+    except Exception as e:state='uncertain';err=type(e).__name__
+    self.s.execute('UPDATE notices SET state=?,error=? WHERE server=? AND eid=? AND uid=?',(state,err,sid,eid,uid));self.s.commit();await asyncio.sleep(.2)
+ async def update(self,u):
+  if not isinstance(u,dict) or type(u.get('update_id')) is not int:return
+  cb=u.get('callback_query');m=cb.get('message') if isinstance(cb,dict) else u.get('message');sender=cb.get('from') if isinstance(cb,dict) else m.get('from') if isinstance(m,dict) else None
+  if not isinstance(m,dict) or not isinstance(sender,dict) or not isinstance(m.get('chat'),dict):return
+  uid=sender.get('id');chat=m['chat']
+  if type(uid) is not int or uid<=0 or uid!=chat.get('id') or chat.get('type')!='private':return
+  if not isinstance(cb,dict) and (type(m.get('date')) is not int or abs(time.time()-m['date'])>180):return
+  if isinstance(cb,dict) and isinstance(cb.get('id'),str):
+   self.spawn(self.ack_callback(cb['id']))
+  if not self.s.execute('INSERT OR IGNORE INTO seen_updates VALUES(?,?)',(u['update_id'],NOW())).rowcount:return
+  self.s.commit()
+  lock=self.user_locks[uid % len(self.user_locks)]
+  async with lock:
+   if isinstance(cb,dict):await self.callback(uid,cb.get('data'))
+   elif isinstance(m.get('text'),str):await self.message(uid,m['text'])
+ async def ack_callback(self,cbid):
+  try:await self.api('answerCallbackQuery',callback_query_id=cbid)
+  except Exception:pass
+ async def updates(self):
+  offset=0
+  while True:
+   try:
+    batch=await self.api('getUpdates',offset=offset,timeout=10,limit=30,allowed_updates=['message','callback_query'])
+    if batch:
+     for u in batch:self.spawn(self.update(u))
+     offset=batch[-1]['update_id']+1
+     while len(self.jobs)>100:await asyncio.sleep(.2)
+   except Exception as e:print('Telegram polling:',type(e).__name__);await asyncio.sleep(2)
+ async def housekeeping(self):
+  while True:
+   await asyncio.sleep(2);now=NOW();t=time.monotonic()
+   for rid,row in list(self.command_pending.items()):
+    if row[2]<=t and row[4] is None:
+     self.command_pending.pop(rid,None);self.s.execute("UPDATE audit SET state='uncertain' WHERE id=?",(rid,));self.s.commit();self.spawn(self._safe_send(row[0],'Ответ сервера не получен. Проверь Minecraft.'))
+   self.link_attempts={k:[a for a in v if t-a<60] for k,v in self.link_attempts.items() if any(t-a<60 for a in v)}
+   self.s.execute('DELETE FROM seen_updates WHERE ts<?',(now-2*86400000,));self.s.execute("DELETE FROM notices WHERE ts<? AND state!='queued'",(now-7*86400000,));self.s.execute('DELETE FROM events WHERE ts<?',(now-7*86400000,));self.s.execute('DELETE FROM audit WHERE ts<?',(now-7*86400000,));self.s.commit()
+ async def ws(self,request):
+  sid=ALIASES.get(request.query.get('server',''),request.query.get('server',''));header=request.headers.get('Authorization','')
+  # Java plugin sends a Bearer header AND a token in the hello payload.
+  if sid not in SERVERS or not hmac.compare_digest(header,'Bearer '+self.bridge):raise web.HTTPUnauthorized()
+  ws=web.WebSocketResponse(max_msg_size=65536,heartbeat=25);await ws.prepare(request)
+  try:
+   hello=await asyncio.wait_for(ws.receive_json(),5)
+   if not isinstance(hello,dict) or hello.get('type')!='hello' or hello.get('protocol')!=2 or not isinstance(hello.get('token'),str) or not hmac.compare_digest(hello['token'],self.bridge):await ws.close(code=1008);return ws
+   role=ALIASES.get(hello.get('role'),hello.get('role'))
+   if role!=sid:await ws.close(code=1008);return ws
+   old=self.clients.get(sid)
+   if old and old is not ws:await old.close()
+   self.clients[sid]=ws;self.last[sid]=time.monotonic();self.epochs.pop(sid,None);self.mode_status.pop(sid,None)
+   epoch=str(hello.get('epoch',''))
+   if re.fullmatch(r'[0-9]{1,19}',epoch):self.epochs[sid]=epoch
+   mode=hello.get('mode')
+   if mode in MODES:self.mode_status[sid]=MODES[mode]+' (сообщён сервером)'
+   await ws.send_json({'type':'ready'})
+   async for msg in ws:
+    if msg.type!=web.WSMsgType.TEXT:continue
+    if self.clients.get(sid) is not ws:break
+    x=json.loads(msg.data)
+    if not isinstance(x,dict):continue
+    self.last[sid]=time.monotonic();typ=x.get('type')
+    if typ=='heartbeat':await ws.send_json({'type':'heartbeat'});continue
+    if typ=='result':
+     rid=x.get('id');row=self.command_pending.get(rid) if isinstance(rid,str) else None
+     if row and row[1]==sid and row[3] is ws:
+      ok=x.get('ok') is True
+      if row[4] is not None:
+       if not row[4].done():row[4].set_result(ok)
+      else:
+       self.command_pending.pop(rid,None);self.s.execute('UPDATE audit SET state=? WHERE id=?',('handled' if ok else 'rejected',rid));self.s.commit();self.spawn(self._safe_send(row[0],'Команда: '+('✅ выполнена' if ok else '⛔ отклонена сервером')))
+     continue
+    if typ!='event':continue
+    eid=x.get('id');name=x.get('name');payload=x.get('payload') or {}
+    if not isinstance(eid,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',eid) or not isinstance(name,str) or not isinstance(payload,dict):continue
+    key=sid+':'+eid;ack=True
+    if name=='packet_kick' and isinstance(payload.get('nick'),str) and NICK.fullmatch(payload['nick']):
+     nick=payload['nick'];cur=self.s.execute('INSERT OR IGNORE INTO events VALUES (?,?,?,?)',(key,sid,nick,NOW()));self.s.commit();count=self.s.execute('SELECT COUNT(*) FROM events WHERE server=? AND ts>?',(sid,NOW()-60000)).fetchone()[0]
+     if cur.rowcount and count>=5 and time.monotonic()-self.last_alert.get('packet:'+sid,float('-inf'))>60:
+      self.last_alert['packet:'+sid]=time.monotonic();self.spawn(self.admins_send(f'⚠ {sid}: {count} пакетных киков за минуту. Возможная перегрузка; не доказательство DDoS.',[[('Предложить остановку','power:stop:'+sid),('Серверы','servers')]]))
+    elif name=='confirm_request' and key not in self.event_seen:
+     code=str(payload.get('code',''));ep=str(payload.get('epoch',''));expires=str(payload.get('expires',''))
+     if re.fullmatch(r'[0-9]{6}',code) and re.fullmatch(r'[0-9]{1,19}',ep) and expires.isdigit() and NOW()<int(expires)<=NOW()+120000:
+      self.epochs[sid]=ep;tok=secrets.token_hex(8);self.admin_requests[tok]=(sid,ep,code,int(expires),ws);self.event_seen[key]=NOW()+120000
+      # Do not log auth secrets or send commands for password/registration.
+      command=str(payload.get('command',''))[:500]
+      if re.match(r'^/?(?:login|register|captcha|linkcode|logibot|confirm2fa|deny2fa)(?:\s|$)',command,re.I):command='[команда авторизации скрыта]'
+      await self.admins_send(f'🛡 {sid} · запрос админ-команды\n{str(payload.get("player",""))[:32]}: {command}',[[('✅ Разрешить','cmdyes:'+tok),('⛔ Отклонить','cmdno:'+tok)]])
+    elif name=='alert' and key not in self.event_seen:
+     self.event_seen[key]=NOW()+120000;k='alert:'+sid
+     if time.monotonic()-self.last_alert.get(k,float('-inf'))>60:
+      self.last_alert[k]=time.monotonic();self.spawn(self.admins_send(f'⚠ {sid}: {str(x.get("text",""))[:1000]}',[[('Состояние серверов','servers'),('Выключить?','power:stop:'+sid)]]))
+    elif name in ('ban','unban','telegram_message'):
+     if name=='ban':body='🚫 Блокировка: '+str(payload.get('player_name','?'))[:32]+'\nПричина: '+str(payload.get('reason','не указана'))[:500];targets=self.admins
+     elif name=='unban':body='🔓 Снятие блокировки. Подробности в Minecraft.';targets=self.admins
+     else:
+      try:target=int(payload['chat_id'])
+      except (KeyError,ValueError,TypeError):target=0
+      body=str(x.get('text',''))[:3500];targets=[target] if 0<target<2**63 and not re.search(r'/(?:confirm|link|login|register)\s+',body,re.I) else []
+     for uid in targets:ack=self.queue_notice(sid,eid,uid,'['+sid+'] '+body) and ack
+    elif name not in ('login_request','packet_kick','confirm_request','alert'):
+     for uid in self.admins:ack=self.queue_notice(sid,eid,uid,'['+sid+'] Событие MakaCore: '+re.sub(r'[^A-Za-z0-9_-]','?',name)[:80]) and ack
+    # Old six-digit login requests are intentionally not an authentication fallback.
+    if ack:await ws.send_json({'type':'event_ack','id':eid})
+  except Exception as e:print('Bridge:',type(e).__name__)
+  finally:
+   if self.clients.get(sid) is ws:self.clients.pop(sid,None);self.epochs.pop(sid,None);self.mode_status.pop(sid,None)
+  return ws
+ async def webhook(self,request):
+  if self.polling or not self.webhook_ready:raise web.HTTPServiceUnavailable()
+  if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''),os.environ['WEBHOOK_SECRET']):raise web.HTTPForbidden()
+  try:u=await request.json()
+  except (ValueError,TypeError):raise web.HTTPBadRequest()
+  await self.update(u);return web.json_response({'ok':True})
+ async def health(self,request):return web.json_response({'ok':True,'webhook_registered':self.webhook_ready})
+ async def run(self):
+  async with ClientSession(timeout=ClientTimeout(total=20)) as http:
+   self.http=http;app=web.Application(client_max_size=65536);app.router.add_get('/api/v2/ws',self.ws);app.router.add_get('/',self.health);app.router.add_get('/health',self.health);app.router.add_post('/telegram/webhook',self.webhook)
+   runner=web.AppRunner(app,access_log=None);await runner.setup();site=web.TCPSite(runner,self.cfg.get('bind','127.0.0.1'),int(self.cfg.get('port',8080)));await site.start()
+   try:
+    if self.polling:await self.api('deleteWebhook',drop_pending_updates=False)
+    else:
+     public=os.environ['PUBLIC_URL'].rstrip('/');secret=os.environ['WEBHOOK_SECRET'];u=urlsplit(public)
+     if u.scheme!='https' or not u.hostname or u.path or u.query or u.fragment or u.username or not re.fullmatch(r'[A-Za-z0-9_-]{32,256}',secret) or hmac.compare_digest(secret,self.bridge):raise ValueError('Webhook requires HTTPS origin and separate secret')
+     self.webhook_ready=True
+     await self.api('setWebhook',url=public+'/telegram/webhook',secret_token=secret,allowed_updates=['message','callback_query'],drop_pending_updates=False,max_connections=4)
+    jobs=[self.monitor(),self.deliveries(),self.housekeeping()]+([self.updates()] if self.polling else [])
+    await asyncio.gather(*jobs)
+   finally:
+    for t in list(self.jobs):t.cancel()
+    await runner.cleanup();self.s.close()
+
+def main():
+ cfg=json.loads(Path(os.environ.get('MAKA_BOT_CONFIG','config.json')).read_text())
+ token=os.environ.get('MAKA_BOT_TOKEN') or os.environ.get('BOT_TOKEN','');bridge=os.environ.get('MAKA_BRIDGE_TOKEN') or os.environ.get('API_SECRET','')
+ if not cfg.get('admins') and os.environ.get('ADMIN_ID'):cfg['admins']=[int(os.environ['ADMIN_ID'])]
+ if not token or len(bridge)<32 or bridge.startswith(('CHANGE_ME','REPLACE_WITH')) or not cfg.get('admins') or any(type(i) is not int or i<=0 or i==123456789 for i in cfg['admins']):raise SystemExit('Укажи реальный Telegram ID, токен бота и отдельный секрет моста ≥32 символов.')
+ if cfg.get('telegram_mode','polling') not in ('polling','webhook'):raise SystemExit('telegram_mode: polling или webhook')
+ if cfg['database']['type'] not in ('mysql','sqlite'):raise SystemExit('database.type: mysql или sqlite')
+ if os.environ.get('PORT'):cfg['port']=int(os.environ['PORT'])
+ if os.environ.get('HOST'):cfg['bind']=os.environ['HOST']
+ asyncio.run(Bot(cfg,token,bridge).run())
+if __name__=='__main__':main()
